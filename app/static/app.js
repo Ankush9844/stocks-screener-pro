@@ -115,7 +115,7 @@ async function fromEmailLink() {
   return r?.ok ? { type: h.get("type") } : { error: "That email link is invalid or has expired." };
 }
 function loginView(msg, mode = "in", email = "") {
-  STATE.user = null; STATE.poll = null; killCharts(); view.onclick = null; shell();
+  STATE.user = null; STATE.poll = STATE.tmpoll = null; killCharts(); view.onclick = null; shell();
   const [title, action, sub] = { in: ["Sign in", "Sign in", "Your watchlist and portfolio journal are saved to your account."],
     up: ["Create your account", "Create account", "Your watchlist and portfolio journal will be saved to this account."],
     reset: ["Reset your password", "Email me a reset link", "Enter your email and we'll send a link to choose a new password."] }[mode];
@@ -151,7 +151,7 @@ $("#logout").onclick = async () => { await fetch("/api/auth/logout", { method: "
 async function route() {
   if (STATE.auth && !STATE.user) return;   // the login screen stays until someone signs in
   killCharts();
-  STATE.poll = null;     // stop any screener polling that belongs to the page we are leaving
+  STATE.poll = STATE.tmpoll = null;     // stop any screener polling that belongs to the page we are leaving
   view.onclick = null;   // views attach their own delegated handler; don't let one leak into the next page
   const [, page, arg] = (location.hash || "#/screener").split("/");
   document.querySelectorAll("#nav a").forEach(a => a.classList.toggle("on", a.getAttribute("href") === "#/" + page));
@@ -161,6 +161,7 @@ async function route() {
     else if (page === "watchlist") await watchlistView();
     else if (page === "portfolio") await portfolioView();
     else if (page === "backtest") await backtestView();
+    else if (page === "swing") await swingView();
     else if (page === "funds") await fundsView();
     else if (page === "learn") learnView();
     else await screenerView();
@@ -184,19 +185,21 @@ function go(sym) { sg.classList.add("hidden"); q.value = ""; location.hash = "#/
 // ---------------------------------------------------------------- screener
 // Screeners run as background jobs on the server: poll until the job finishes, showing progress and the best rows so far.
 // Returns null if the user navigated away while polling (the caller must then do nothing).
-async function screen(path, refresh, what) {
-  const token = STATE.poll = Symbol();
-  let d = await api(path + (refresh ? "?refresh=true" : ""));
+// Options: `el` is where the progress bar is drawn (default: the whole page), `key` names the polling slot so two jobs on
+// one page don't cancel each other, `note` replaces the line about what the first run downloads.
+async function screen(path, refresh, what, { el = view, key = "poll", note } = {}) {
+  const token = STATE[key] = Symbol();
+  let d = await api(path + (refresh ? (path.includes("?") ? "&" : "?") + "refresh=true" : ""));
   while (d.progress && d.progress.running) {
-    if (STATE.poll !== token) return null;
+    if (STATE[key] !== token) return null;
     const p = d.progress, pc = p.total ? p.done / p.total * 100 : 0, eta = p.done > 3 ? Math.round(p.elapsed / p.done * (p.total - p.done)) : null;
     const done = [...d.rows].filter(r => r.score != null).sort((a, b) => b.score - a.score).slice(0, 12);
-    view.innerHTML = `<div class="card"><h3>Analysing ${what}… ${p.done} of ${p.total}</h3><div class="bar" style="height:10px"><i style="width:${pc.toFixed(1)}%;background:var(--accent)"></i></div>
-      <p class="note">${p.elapsed}s elapsed${eta != null ? `, roughly ${eta}s to go` : ""}. ${STATE.mode === "live" ? "The first run downloads prices, ratios and statements for every stock; later runs come from the cache (prices 6h, fundamentals 24h)." : ""} ${STATE.serverless ? "On this host the job only advances while this page keeps polling, so leave it open." : "You can use other tabs meanwhile: the job keeps running on the server."}</p>
+    el.innerHTML = `<div class="card"><h3>Analysing ${what}… ${p.done} of ${p.total}</h3><div class="bar" style="height:10px"><i style="width:${pc.toFixed(1)}%;background:var(--accent)"></i></div>
+      <p class="note">${p.elapsed}s elapsed${eta != null ? `, roughly ${eta}s to go` : ""}. ${note ?? (STATE.mode === "live" ? "The first run downloads prices, ratios and statements for every stock; later runs come from the cache (prices 6h, fundamentals 24h)." : "")} ${STATE.serverless ? "On this host the job only advances while this page keeps polling, so leave it open." : "You can use other tabs meanwhile: the job keeps running on the server."}</p>
       ${p.error ? `<p class="neg">${esc(p.error)}</p>` : ""}
       ${done.length ? `<p class="note" style="margin-top:10px">Highest scores so far:</p>${done.map(r => `<a class="pill" href="#/stock/${encodeURIComponent(r.symbol)}">${esc(r.symbol.replace(".NS", ""))} · ${num(r.score, 0)}</a>`).join("")}` : ""}</div>`;
     await new Promise(r => setTimeout(r, STATE.serverless ? 300 : 2500));
-    if (STATE.poll !== token) return null;
+    if (STATE[key] !== token) return null;
     d = await api(path);
   }
   return d;
@@ -612,6 +615,95 @@ async function backtestView() {
   $("#brun").onclick = () => { killCharts(); run(); }; run();
 }
 
+// ---------------------------------------------------------------- swing lab
+// Today's setups (breakout, pullback, oversold bounce) with a sized trade plan, a market check, and the Time Machine,
+// which replays each setup on past candles and says in plain words whether it found an edge.
+async function swingView() {
+  const P = STATE.swing || (STATE.swing = { group: "", capital: +localStorage.getItem("swingCapital") || 500000, risk: +localStorage.getItem("swingRisk") || 1 });
+  view.innerHTML = `<h2>Swing lab</h2><p class="sub">Swing trades on Indian stocks, held for days to weeks, from daily candles. Find a setup, size it so one loss stays small, and check on past data whether the setup ever had an edge before you trust it.</p>
+  <div id="swm"></div>
+  <div class="filters"><label>Universe<select id="swg">${["All", ...STATE.groups].map(g => `<option ${g === (P.group || STATE.groups[0]) ? "selected" : ""}>${esc(g)}</option>`).join("")}</select></label>
+    <label>Your trading capital ₹<input id="swc" type="number" min="0" step="1000" value="${P.capital}" style="width:130px"></label>
+    <label>Risk per trade %<input id="swr" type="number" min="0.1" max="5" step="0.1" value="${P.risk}" style="width:90px"></label>
+    <button class="primary" id="swgo">Update</button><button id="swref" title="Download fresh prices for this universe">Refresh prices</button></div>
+  <h3>Today's setups</h3><div id="sws"><div class="spin">Scanning…</div></div>
+  <div class="card" style="margin-top:14px"><h3>Time Machine: did these setups work in the past?</h3>
+    <p class="note">Replays all three setups on up to 10 years of daily candles for the universe chosen above. Trades enter at the next day's open; if a candle touches both stop and target the stop counts first; Indian trading costs are taken off every trade; and the result is compared with buying on random days in an uptrend.</p>
+    <button class="primary" id="swtm">Run the Time Machine</button><div id="swt" style="margin-top:12px"></div></div>
+  <div class="card" style="margin-top:14px"><h3>How to use this</h3><ul class="reasons">
+    <li class="neu"><b>1.</b> Run the Time Machine and read the verdict for each of the three setups.</li>
+    <li class="neu"><b>2.</b> Take only a setup that shows “some evidence of edge”, and paper-trade it for 1–2 months: note each trade in Portfolio &amp; journal without putting money in.</li>
+    <li class="neu"><b>3.</b> Only then consider small real money, never risking more than 1% of your capital on a trade.</li>
+    <li class="neg">If all three say “no edge found”, that is a useful answer too: a plain Nifty index fund is probably the better use of this money.</li></ul></div>`;
+  api("/api/swing/market").then(m => { const el = $("#swm"); if (!el || m.ok == null) return;
+    el.innerHTML = m.ok ? `<p class="note" style="margin:0 0 12px"><span class="pos">●</span> ${esc(m.text)} <span class="muted">(${esc(m.as_of)})</span></p>`
+      : `<div class="warn" style="margin-bottom:12px"><b>Market check:</b> ${esc(m.text)} <span class="muted">(${esc(m.as_of)})</span></div>`; }).catch(() => {});
+  const short = s => s.replace(".NS", ""), grp = () => encodeURIComponent(P.group);
+  const read = () => { P.group = $("#swg").value || P.group; P.capital = Math.max(0, +$("#swc").value || 0); P.risk = Math.min(5, Math.max(0, +$("#swr").value || 0));
+    localStorage.setItem("swingCapital", P.capital); localStorage.setItem("swingRisk", P.risk); };
+  const scan = refresh => scanRun(refresh).catch(e => { const el = $("#sws"); if (el && !e.auth) el.innerHTML = `<div class="card neg">${esc(e.message)}</div>`; });
+  const scanRun = async refresh => {
+    const d = await screen(`/api/swing/scan?group=${grp()}&capital=${P.capital}&risk=${P.risk}`, refresh, "candles for swing setups",
+      { el: $("#sws"), note: STATE.mode === "live" ? "Only daily prices are needed; they are shared with the screener's cache (6h)." : "" });
+    if (!d || !$("#sws")) return;
+    P.group = d.group;
+    $("#swg").innerHTML = d.groups.map(g => `<option ${g === d.group ? "selected" : ""}>${esc(g)}</option>`).join("");
+    const S = d.strategies, rows = d.setups;
+    $("#sws").innerHTML = `<p class="note" style="margin:0 0 8px">${rows.length} setup${rows.length === 1 ? "" : "s"} in ${d.scanned} stocks (${esc(d.group)}) on the candle of ${esc(d.last_candle || "-")}${d.failed.length ? ` · ${d.failed.length} without enough data` : ""}.
+      Sized for ${money(d.capital)} at ${num(d.risk, 1)}% risk per trade (${money(d.capital * d.risk / 100)} lost if the stop is hit), with at most ${pct(d.max_weight, 0)} of capital in one stock.</p>
+    ${rows.length ? `<div class="tablewrap"><table><thead><tr><th>Stock</th><th>Setup</th><th>Close</th><th>Stop-loss</th><th>Target</th><th>Shares</th><th>Position</th><th>Risk</th><th>Exit by</th></tr></thead><tbody>
+      ${rows.map(r => `<tr class="click" data-s="${esc(r.symbol)}"><td><b>${esc(short(r.symbol))}</b> <span class="muted">${esc(r.name)}</span></td><td title="${esc(S[r.strategy].rule)}">${esc(r.strategy_name)}</td>
+        <td>${num(r.entry)}</td><td class="neg">${num(r.stop)} <span class="muted">${pct(r.stop / r.entry - 1)}</span></td><td class="pos">${num(r.target)} <span class="muted">+${pct(r.target / r.entry - 1)}</span></td>
+        <td><b>${num(r.size.qty, 0)}</b>${r.size.capped ? ` <span class="muted" title="Limited by the ${pct(d.max_weight, 0)}-of-capital cap, so the risk is below your ${num(d.risk, 1)}%">capped</span>` : ""}</td><td>${money(r.size.value)}</td><td>${money(r.size.risk)}</td><td class="muted">${r.hold} days</td></tr>`).join("")}</tbody></table></div>`
+      : `<div class="card neu">No setups on the latest candle. That is normal: on most days most stocks are not doing anything special. Check again after the next close.</div>`}
+    <p class="note" style="margin-top:8px">A setup is confirmed at the close, so you buy at the next day's open. The levels above use the last close as the entry: if the stock opens far from it, move stop and target by the same amount, and skip the trade if it opens above the target or below the stop. The stop sits ${S.breakout.stop_atr}× the stock's typical daily range (ATR) below entry. Hover a setup name for its rule; click a row to open the stock.</p>
+    <div class="grid g3" style="margin-top:10px">${Object.values(S).map(s => `<div class="card"><h3>${esc(s.name)}</h3><p class="note">${esc(s.rule)}</p><p class="note">${esc(s.exit)}</p></div>`).join("")}</div>`;
+    $("#sws").querySelector("tbody")?.addEventListener("click", e => { const t = e.target.closest("tr[data-s]"); if (t) location.hash = "#/stock/" + encodeURIComponent(t.dataset.s); });
+  };
+  const range = r => r ? `<span>· likely range</span><span class="muted">${(r[0] * 100).toFixed(2)}% to ${(r[1] * 100).toFixed(2)}%</span>` : "";
+  const half = h => h.n ? `${spct(h.avg, 2)} · ${pct(h.win_rate, 0)} wins · ${h.n} trades` : "no trades";
+  const tmCard = s => { const v = s.verdict, cls = { some: "BUY", weak: "HOLD", few: "HOLD", none: "SELL" }[v.level];
+    return `<div class="card"><div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap"><h3 style="margin:0">${esc(s.name)}</h3><span class="sig ${cls}">${esc(v.label)}</span></div>
+    <p style="margin:8px 0">${esc(v.text)}</p>
+    ${s.n ? `<div class="kv"><span>Trades</span><span>${s.n} in ${s.stocks} stocks</span>
+      <span>Win rate</span><span>${pct(s.win_rate, 0)}</span>
+      <span>Average trade, net</span><span>${spct(s.avg, 2)}</span>${range(s.avg_range)}
+      <span>Random entry</span><span>${spct(s.baseline.avg, 2)} <span class="muted">(${pct(s.baseline.win_rate, 0)} wins)</span></span>
+      <span>Edge over random</span><span>${spct(s.edge, 2)}</span>${range(s.edge_range)}
+      <span>Average win / loss</span><span>${spct(s.avg_win, 1)} / ${spct(s.avg_loss, 1)}</span>
+      <span>Per unit risked</span><span>${num(s.expectancy_r, 2)}R</span>
+      <span>Target / stop / time</span><span>${s.exits.target} / ${s.exits.stop} / ${s.exits.time}</span>
+      <span>Average holding</span><span>${num(s.avg_days, 0)} trading days</span>
+      <span>Older half</span><span>${half(s.older)}</span>
+      <span>Recent half</span><span>${half(s.recent)}</span></div>
+    <p class="note" style="margin:6px 0 0">Halves split at ${esc(s.older.to.slice(0, 7))}. All figures are after costs.</p>
+    <details style="margin-top:10px"><summary class="note" style="cursor:pointer">Year by year and latest trades</summary>
+      <div style="overflow-x:auto"><table><thead><tr><th>Year</th><th>Trades</th><th>Win rate</th><th>Average trade</th></tr></thead><tbody>${s.years.map(y => `<tr><td>${y.year}</td><td>${y.n}</td><td>${pct(y.win_rate, 0)}</td><td>${spct(y.avg, 2)}</td></tr>`).join("")}</tbody></table>
+      <table style="margin-top:10px"><thead><tr><th>Stock</th><th>Bought</th><th>Sold</th><th>Exit</th><th>Result</th></tr></thead><tbody>${s.last_trades.map(t => `<tr><td>${esc(short(t.symbol))}</td><td>${esc(t.in)}</td><td>${esc(t.out)}</td><td class="muted">${esc(t.why)}</td><td>${spct(t.ret, 1)}</td></tr>`).join("")}</tbody></table></div></details>` : ""}</div>`; };
+  const timeMachine = async refresh => {
+    const btn = $("#swtm"); btn.disabled = true;
+    try {
+      const d = await screen(`/api/swing/timemachine?group=${grp()}`, refresh, "up to 10 years of candles",
+        { el: $("#swt"), key: "tmpoll", note: STATE.mode === "live" ? "The first run downloads 10 years of daily prices for every stock in the universe; later runs use the cache." : "" });
+      if (!d || !$("#swt")) return;
+      $("#swt").innerHTML = !d.strategies ? `<p class="neg">${esc(d.progress?.error || "The replay did not finish. Try again.")}</p>` : `
+      <p class="note">${d.stocks} stocks from ${esc(d.group)}${d.period ? `, trades from ${esc(d.period.from)} to ${esc(d.period.to)}` : ""}${d.failed.length ? ` · ${d.failed.length} stocks skipped (no data or under a year of history)` : ""}. ${STATE.mode === "demo" ? "<b>Demo prices are made-up numbers, so nothing found here means anything. Run it on live data.</b>" : ""}</p>
+      <div class="grid g3">${Object.values(d.strategies).map(tmCard).join("")}</div>
+      <p class="note" style="margin-top:10px">“Likely” ranges are 95% ranges from re-drawing whole months of trades 2,000 times: if a range includes zero, the average could be luck. “Random entry” buys on random days when the stock was above its 200-day average, with the same stop, target and time limit, so it shows what the exits alone would have earned.</p>
+      <h3 style="margin-top:14px">Read this before trusting the result</h3><ul class="reasons">${d.caveats.map(c => `<li class="neg">${esc(c)}</li>`).join("")}</ul>
+      <button id="swtmr" style="margin-top:8px" title="Download fresh prices and replay">Refresh prices and rerun</button>`;
+      const again = $("#swtmr"); if (again) again.onclick = () => timeMachine(true);
+      btn.textContent = "Run again";
+    } catch (e) { const el = $("#swt"); if (el && !e.auth) el.innerHTML = `<p class="neg">${esc(e.message)}</p>`; }
+    finally { btn.disabled = false; }
+  };
+  $("#swgo").onclick = () => { read(); scan(); };
+  $("#swref").onclick = () => { read(); scan(true); };
+  $("#swg").onchange = () => { read(); STATE.tmpoll = null; $("#swt").innerHTML = ""; $("#swtm").textContent = "Run the Time Machine"; scan(); };
+  $("#swtm").onclick = () => timeMachine();
+  await scan();
+}
+
 // ---------------------------------------------------------------- mutual funds
 let FUND_SEL = new Map();
 async function fundsView() {
@@ -658,6 +750,8 @@ function learnView() {
     ["Sharpe ratio", "Return above the risk-free rate per unit of volatility. Higher = better reward for risk."],
     ["Tracking error", "For index funds: how far the fund strays from its index. Lower is better."],
     ["XIRR", "Annualised return that accounts for the timing of each SIP instalment."],
+    ["Swing trade", "A trade held for days to weeks. The Swing lab sizes each one so a stopped-out trade costs a fixed small share of your capital (1% by default), and its Time Machine checks the setup on past prices first."],
+    ["R (risk unit)", "The amount you lose if the stop is hit. A trade that makes twice that is +2R. An edge means the average trade is above 0R after costs."],
     ["ETF", "Exchange-traded fund: a basket (an index, a sector, gold…) that trades like a share. Buy it for the basket, judge it on cost, tracking and liquidity, not on company fundamentals."],
     ["Core vs satellite", "Core = broad index ETFs you hold for decades. Satellite = sector, factor, international or commodity tilts you add deliberately and keep small."]];
   view.innerHTML = `<h2>Learn: how to become a good investor</h2><p class="sub">The app shows evidence; these habits decide whether you profit from it.</p>

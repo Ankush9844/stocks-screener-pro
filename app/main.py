@@ -10,7 +10,7 @@ from fastapi import Body, Depends, FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
-from . import analysis, data, mf, supa, universe
+from . import analysis, data, mf, supa, swing, universe
 
 ACCESS_COOKIE, REFRESH_COOKIE = "sp_at", "sp_rt"
 
@@ -135,10 +135,12 @@ def row(sym: str, a: dict) -> dict:
 
 # ------------------------------------------------------------------ background screening
 def _work(job: dict, batch: list[str], workers: int = WORKERS):
-    """Analyse `batch` into job["rows"] / job["failed"] (blocking)."""
+    """Analyse `batch` into job["rows"] / job["failed"] (blocking). job["fn"] replaces the default per-symbol analysis."""
+    fn = job.get("fn") or (lambda sym: row(sym, analyze(sym)))
+
     def one(sym):
         try:
-            r = row(sym, analyze(sym))
+            r = fn(sym)
         except Exception as e:
             r = {"symbol": sym, "error": str(e)}
         with _jobs_lock:
@@ -151,7 +153,7 @@ def _work(job: dict, batch: list[str], workers: int = WORKERS):
 def _finish(name: str, job: dict, syms: list[str], extra):
     order = {s: k for k, s in enumerate(syms)}
     rows = sorted(job["rows"], key=lambda r: order.get(r["symbol"], 1e9))
-    res = {"rows": rows, "failed": list(job["failed"]), "changes": _record_signals(rows), "mode": data.mode(),
+    res = {"rows": rows, "failed": list(job["failed"]), "changes": _record_signals(rows) if job.get("record", True) else [], "mode": data.mode(),
            "as_of": time.strftime("%Y-%m-%d %H:%M"), "seconds": round(time.time() - job["started"])}
     if extra:
         res.update(extra(rows))
@@ -200,11 +202,12 @@ def _step(name: str, job: dict, syms: list[str], extra, budget: float):
         job["error"], job["running"] = f"{type(e).__name__}: {e}", False
 
 
-def _screen(name: str, syms: list[str], refresh: bool = False, extra=None, ttl: int = 1800) -> dict:
+def _screen(name: str, syms: list[str], refresh: bool = False, extra=None, ttl: int = 1800, fn=None, record: bool = True) -> dict:
     """Screener results for `syms`. The first call starts a job and returns straight away with the rows done so far plus a
     `progress` block; the client polls until `progress.running` is false. Finished results are kept for `ttl` seconds.
     Refresh drops cached prices (ratios and statements keep their 24h cache: refetching those for 500 stocks is what gets
-    a client throttled by Yahoo)."""
+    a client throttled by Yahoo). `fn(symbol) -> row` swaps the per-symbol work (the Swing lab uses it); `record=False`
+    keeps such a job out of the signal history."""
     with _jobs_lock:
         job = _jobs.get(name)
         running = bool(job and job["running"])
@@ -219,7 +222,8 @@ def _screen(name: str, syms: list[str], refresh: bool = False, extra=None, ttl: 
     with _jobs_lock:
         job = _jobs.get(name)
         if not job or not job["running"]:
-            job = _jobs[name] = {"running": True, "done": 0, "total": len(syms), "rows": [], "failed": [], "pending": list(syms), "started": time.time()}
+            job = _jobs[name] = {"running": True, "done": 0, "total": len(syms), "rows": [], "failed": [], "pending": list(syms), "started": time.time(),
+                                 "fn": fn, "record": record}
             if not SERVERLESS:
                 threading.Thread(target=_run_screen, args=(name, syms, job, extra), daemon=True).start()
     if SERVERLESS and job["running"]:
@@ -381,6 +385,68 @@ def backtest_momentum(top_n: int = Query(10, ge=3, le=30), lookback_months: int 
         res["group"], res["groups"], res["mode"] = group, groups, data.mode()
         return res
     return ok(cached(f"bt:{group}:{top_n}:{lookback_months}", 3600, run))
+
+
+# ------------------------------------------------------------------ swing lab (setups, position sizing, Time Machine)
+_tm_stash: dict = {}        # Time Machine job name -> {symbol: trades}; kept out of the polled rows, dropped once summarised
+
+
+def _swing_universe(group: str) -> tuple[str, list[str], list[str]]:
+    groups = universe.groups()
+    if group != "All":
+        group = group if group in groups else (groups[0] if groups else "All")
+    return group, ["All"] + groups, [u["symbol"] for u in universe.load_universe() if group == "All" or u["group"] == group]
+
+
+def _swing_frame(sym: str, years: int) -> pd.DataFrame:
+    df = data.get_history(sym, years)
+    if df is None or len(df) < swing.MIN_BARS:
+        raise ValueError(f"Not enough price history for {sym}")
+    return df
+
+
+def _swing_scan_one(sym: str) -> dict:
+    df = _swing_frame(sym, 5)                # the same 5-year candles the screener caches
+    u = universe.lookup(sym) or {}
+    return {"symbol": sym, "name": u.get("name") or sym, "group": u.get("group"), "sector": u.get("sector"),
+            "date": df.index[-1].strftime("%Y-%m-%d"), "setups": swing.scan(df)}
+
+
+@app.get("/api/swing/market")
+def swing_market():
+    return ok(cached("swing:market", 1800, lambda: swing.market(bench_df())))
+
+
+@app.get("/api/swing/scan")
+def swing_scan(group: str = "", capital: float = Query(500000, ge=0, le=1e12), risk: float = Query(1.0, ge=0, le=5), refresh: bool = False):
+    """Today's swing setups for one index group, each with entry, stop, target and a position size for `capital` at
+    `risk`% per trade. Background job: poll until progress.running is false (sizing is applied per request, not cached)."""
+    group, groups, syms = _swing_universe(group)
+    res = _screen(f"swing:scan:{group}", syms, refresh, fn=_swing_scan_one, record=False)
+    setups = [{"symbol": r["symbol"], "name": r["name"], "group": r["group"], "sector": r["sector"], "date": r["date"], **s,
+               "size": swing.position_size(capital, risk, s["entry"], s["stop"])}
+              for r in res["rows"] for s in r["setups"]]
+    return ok({**res, "rows": [{"symbol": r["symbol"]} for r in res["rows"]], "setups": setups, "scanned": len(res["rows"]),
+               "last_candle": max((r["date"] for r in res["rows"]), default=None), "group": group, "groups": groups,
+               "capital": capital, "risk": risk, "max_weight": swing.MAX_WEIGHT, "strategies": swing.describe()})
+
+
+@app.get("/api/swing/timemachine")
+def swing_timemachine(group: str = "", refresh: bool = False):
+    """Replay all three strategies on up to 10 years of daily candles for one index group. Background job like the screener."""
+    group, groups, syms = _swing_universe(group)
+    name = f"swing:tm:{group}"
+
+    def one(sym):
+        res = swing.backtest_stock(_swing_frame(sym, 10), sym)
+        _tm_stash.setdefault(name, {})[sym] = res
+        return {"symbol": sym, "trades": sum(len(v["trades"]) for v in res.values())}
+
+    def summarise(rows):
+        stash = _tm_stash.pop(name, {})
+        return swing.summarize({r["symbol"]: stash[r["symbol"]] for r in rows if r["symbol"] in stash})
+
+    return ok({**_screen(name, syms, refresh, extra=summarise, ttl=6 * 3600, fn=one, record=False), "group": group, "groups": groups})
 
 
 # ------------------------------------------------------------------ login (Supabase Auth; the session lives in HttpOnly cookies)
