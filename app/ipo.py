@@ -1,7 +1,7 @@
 """IPO desk: open, upcoming and recently listed Indian IPOs (Mainboard and SME), with a rule-based "apply or skip"
 view for listing gains and the profit per lot if you are allotted.
 
-Data: the IPO Guru API (https://www.ipoguru.in/ipo-gmp-details-developer-api). Set IPOGURU_API_KEY (free key from their
+Data: the IPO Guru API (https://www.ipoguru.in/ipo-gmp-details-developer-api). Set IPO_API_KEY (free key from their
 developer portal). The free plan allows 10 requests a day and 1 a minute, so the whole calendar is read in one call and
 cached for hours. Without a key, or in demo mode, the page shows clearly labelled sample issues.
 
@@ -46,7 +46,7 @@ class IpoError(Exception):
 
 
 def key() -> str:
-    return (os.environ.get("IPOGURU_API_KEY") or "").strip()
+    return (os.environ.get("IPO_API_KEY") or os.environ.get("IPOGURU_API_KEY") or "").strip()   # second name: the old one
 
 
 def source() -> tuple[str, str]:
@@ -54,7 +54,7 @@ def source() -> tuple[str, str]:
     if data.mode() == "demo":
         return "sample", "the app is running in demo mode"
     if not key():
-        return "sample", "no IPOGURU_API_KEY is set"
+        return "sample", "no IPO_API_KEY is set"
     return "live", ""
 
 
@@ -90,8 +90,8 @@ def _get(path: str, **params) -> tuple[dict, dict]:
         j = {}
     if r.status_code != 200 or not j.get("success", True):
         code = j.get("error") or r.status_code
-        msg = {"invalid_key": "The IPOGURU_API_KEY is wrong or has been paused. Check it in the IPO Guru developer portal.",
-               "missing_key": "No IPOGURU_API_KEY was sent.",
+        msg = {"invalid_key": "The IPO_API_KEY is wrong or has been paused. Check it in the IPO Guru developer portal.",
+               "missing_key": "No IPO_API_KEY was sent.",
                "rate_limited": "The IPO data service allows one request a minute on the free plan. Try again in a minute.",
                "daily_quota_reached": f"Today's IPO data quota is used up{' (resets ' + str(j['resets_at']) + ')' if j.get('resets_at') else ''}."}.get(code)
         raise IpoError(msg or f"IPO data service error {r.status_code}: {j.get('message') or r.reason}")

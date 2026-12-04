@@ -850,7 +850,7 @@ async function ipoView(refresh) {
       <p class="note">Chance ≈ 1 ÷ subscription once the issue is oversubscribed: retail allotment is then a lottery of one lot per applicant. Applying for more lots from one account does not improve it; separate accounts of family members do.</p>`}</div></div>`; };
   const draw = () => {
     view.innerHTML = `<h2>IPOs</h2><p class="sub">Mainboard and SME public issues: what is open, what is coming, and how recent listings turned out. Click an issue for the verdict, the profit on one lot and your chance of allotment.</p>
-    ${d.source === "sample" ? `<div class="warn"><b>Sample data, not real IPOs</b> (${esc(d.reason)}). For live issues: get a free key at <a href="https://www.ipoguru.in/developer/login" target="_blank" rel="noopener" style="color:inherit">ipoguru.in/developer</a>, put <code>IPOGURU_API_KEY=your_key</code> in the <code>.env</code> file (on Vercel: Project Settings › Environment Variables) and restart.</div>` : ""}
+    ${d.source === "sample" ? `<div class="warn"><b>Sample data, not real IPOs</b> (${esc(d.reason)}). For live issues: get a free key at <a href="https://www.ipoguru.in/developer/login" target="_blank" rel="noopener" style="color:inherit">ipoguru.in/developer</a>, put <code>IPO_API_KEY=your_key</code> in the <code>.env</code> file (on Vercel: Project Settings › Environment Variables) and restart.</div>` : ""}
     ${d.stale ? `<div class="warn">Showing the last saved copy from ${esc(d.fetched_at)}. ${esc(d.stale)}</div>` : ""}
     <div class="grid g4" style="margin-bottom:14px">
       <div class="card stat"><div class="l">Open now</div><div class="v">${d.open.length}</div><div class="note">${d.open.filter(r => r.verdict === "APPLY").length} rated APPLY</div></div>
