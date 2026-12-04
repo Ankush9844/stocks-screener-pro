@@ -307,6 +307,32 @@ def stock(symbol: str, days: int = Query(504, ge=30, le=1260)):
                "in_universe": u is not None, "history": _symbol_changes(sym)})
 
 
+@app.get("/api/candles/{symbol}")
+def candles(symbol: str, tf: str = "1d"):
+    """Open/high/low/close/volume for the chart page. tf: 5m, 15m, 1h (intraday, exchange-local time as epoch seconds),
+    1d, 1wk, 1mo (dates; week and month are built from up to 10 years of daily candles)."""
+    sym = data.normalize(symbol)
+    if tf not in ("1d", "1wk", "1mo", *data.INTRADAY):
+        raise HTTPException(400, "tf must be one of 5m, 15m, 1h, 1d, 1wk, 1mo.")
+    try:
+        df = data.get_intraday(sym, tf) if tf in data.INTRADAY else data.get_history(sym, 10)
+    except Exception as e:
+        if data.rate_limited(e):
+            raise HTTPException(503, "Yahoo Finance is rate-limiting requests right now. Wait a minute and try again.")
+        raise
+    if df is None or df.empty:
+        raise HTTPException(404, f"No price data for '{sym}'. Check the ticker (NSE: RELIANCE.NS, BSE: RELIANCE.BO, US: us:AAPL).")
+    if tf in ("1wk", "1mo"):
+        df = df.assign(t=df.index).groupby(df.index.to_period("W" if tf == "1wk" else "M")).agg(
+            t=("t", "first"), Open=("Open", "first"), High=("High", "max"), Low=("Low", "min"), Close=("Close", "last"), Volume=("Volume", "sum")).set_index("t")
+    intraday = tf in data.INTRADAY
+    u = universe.lookup(sym) or universe.lookup_etf(sym) or {}
+    col = lambda k, d=2: [round(float(v), d) for v in df[k]]
+    return ok({"symbol": sym, "name": u.get("name") or ("Nifty 50" if sym == data.BENCH else sym), "tf": tf, "intraday": intraday, "mode": data.mode(),
+               "t": [int(x.value // 10**9) for x in df.index] if intraday else [x.strftime("%Y-%m-%d") for x in df.index],
+               "o": col("Open"), "h": col("High"), "l": col("Low"), "c": col("Close"), "v": col("Volume", 0)})
+
+
 @app.get("/api/financials/{symbol}")
 def financials(symbol: str):
     """Five years of annual statements + recent quarters, with plain-English trend takeaways."""

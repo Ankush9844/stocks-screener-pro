@@ -36,7 +36,7 @@ async function api(path, opts, retried) {
 const spin = msg => view.innerHTML = `<div class="spin">${esc(msg || "Loading…")}</div>`;
 const fail = e => { if (e.auth) return;   // the login screen is already showing
   view.innerHTML = `<div class="card"><h3>Something went wrong</h3><p class="neg">${esc(e.message)}</p></div>`; };
-function killCharts() { charts.forEach(c => c.destroy()); charts = []; }
+function killCharts() { charts.forEach(c => c.destroy()); charts = []; if (STATE.lwc) { STATE.lwc.remove(); STATE.lwc = STATE.onTheme = null; } }
 function chart(el, cfg) { const c = new Chart(el, cfg); charts.push(c); return c; }
 const css = name => getComputedStyle(document.documentElement).getPropertyValue(name).trim();   // current theme colour
 // Chart options are built per chart (not shared) so each one reads the colours of the theme active when it is drawn.
@@ -56,6 +56,7 @@ function applyTheme(t, save = true) {
     c.data.datasets.forEach(d => { if (d.themed) d.borderColor = css(d.themed); if (d.themedBg) d.backgroundColor = css(d.themedBg); });
     c.update("none");
   });
+  if (STATE.onTheme) STATE.onTheme();   // the chart workspace redraws itself in the new colours
 }
 $("#theme").onclick = () => applyTheme(document.documentElement.dataset.theme === "dark" ? "light" : "dark");
 matchMedia("(prefers-color-scheme: light)").addEventListener("change", e => { if (!localStorage.getItem("theme")) applyTheme(e.matches ? "light" : "dark", false); });
@@ -158,6 +159,7 @@ async function route() {
   try {
     if (page === "stock") await stockView(decodeURIComponent(arg));
     else if (page === "etfs") await etfsView();
+    else if (page === "chart") await chartView(arg && decodeURIComponent(arg));
     else if (page === "watchlist") await watchlistView();
     else if (page === "portfolio") await portfolioView();
     else if (page === "backtest") await backtestView();
@@ -307,9 +309,10 @@ function priceCharts(a) {
       { data: labels.map(() => 70), borderColor: "rgba(229,83,75,.5)", borderDash: [4, 4], pointRadius: 0, borderWidth: 1 },
       { data: labels.map(() => 30), borderColor: "rgba(46,166,107,.5)", borderDash: [4, 4], pointRadius: 0, borderWidth: 1 }] }, options: ro }); };
   draw(504);
+  $("#fullc").href = "#/chart/" + encodeURIComponent(a.symbol);
   $("#rng").onclick = e => { const n = e.target.dataset.n; if (!n) return; $("#rng").querySelectorAll("button").forEach(b => b.classList.toggle("on", b === e.target)); draw(+n); };
 }
-const chartCard = () => `<div class="card" style="margin-top:14px"><div style="display:flex;justify-content:space-between;flex-wrap:wrap;gap:8px"><h3>Price, 50 &amp; 200-day averages</h3>
+const chartCard = () => `<div class="card" style="margin-top:14px"><div style="display:flex;justify-content:space-between;flex-wrap:wrap;gap:8px"><h3>Price, 50 &amp; 200-day averages <a class="note" id="fullc" style="color:var(--blue);font-weight:400;margin-left:8px">Open full chart with indicators →</a></h3>
     <div class="tabs" id="rng">${[["6M", 126], ["1Y", 252], ["2Y", 504]].map(([l, n]) => `<button data-n="${n}" class="${n === 504 ? "on" : ""}">${l}</button>`).join("")}</div></div>
     <div class="chartbox"><canvas id="pc"></canvas></div><div class="chartbox sm"><canvas id="rc"></canvas></div></div>`;
 
@@ -555,6 +558,170 @@ function peersCard(el, p, self) {
     <td style="color:${scoreColor(r.score)}">${num(r.score, 0)}</td><td>${sigBadge(r.signals.long.signal)}</td><td>${sigBadge(r.signals.medium.signal)}</td></tr>`).join("")}</tbody></table></div>
   <p class="note">Green/red = better/worse than the sector median (cheaper P/E and P/B, higher ROE). Ratios only mean something within a sector, and cheap can be cheap for a reason.</p>`;
   el.onclick = e => { const t = e.target.closest("tr[data-s]"); if (t && t.dataset.s !== self) location.hash = "#/stock/" + encodeURIComponent(t.dataset.s); };
+}
+
+// ---------------------------------------------------------------- chart workspace
+// Candles on six timeframes with indicators you add, tune and remove, plus your own price levels. The maths runs in the
+// browser on the candles from /api/candles, so changing a period redraws at once. Drawn with TradingView Lightweight Charts.
+const TA = {
+  sma(x, n) { const o = Array(x.length).fill(null); let s = 0; for (let i = 0; i < x.length; i++) { s += x[i]; if (i >= n) s -= x[i - n]; if (i >= n - 1) o[i] = s / n; } return o; },
+  ema(x, n, from = 0) { const o = Array(x.length).fill(null), k = 2 / (n + 1); let e = null, s = 0;   // seeded with the SMA of the first n values
+    for (let i = from; i < x.length; i++) { if (x[i] == null) continue; if (e == null) { s += x[i]; if (i - from === n - 1) o[i] = e = s / n; } else o[i] = e = x[i] * k + e * (1 - k); } return o; },
+  wilder(x, n, from) { const o = Array(x.length).fill(null); let e = null, s = 0;                        // Wilder's smoothing (RSI, ATR)
+    for (let i = from; i < x.length; i++) { if (e == null) { s += x[i]; if (i - from === n - 1) o[i] = e = s / n; } else o[i] = e = (e * (n - 1) + x[i]) / n; } return o; },
+  std(x, n) { const m = TA.sma(x, n); return m.map((mu, i) => { if (mu == null) return null; let s = 0; for (let j = i - n + 1; j <= i; j++) s += (x[j] - mu) ** 2; return Math.sqrt(s / n); }); },
+  rsi(c, n) { const up = c.map((v, i) => i ? Math.max(v - c[i - 1], 0) : 0), dn = c.map((v, i) => i ? Math.max(c[i - 1] - v, 0) : 0), a = TA.wilder(up, n, 1), b = TA.wilder(dn, n, 1);
+    return a.map((g, i) => g == null ? null : b[i] === 0 ? 100 : 100 - 100 / (1 + g / b[i])); },
+  tr(d) { return d.c.map((_, i) => i ? Math.max(d.h[i] - d.l[i], Math.abs(d.h[i] - d.c[i - 1]), Math.abs(d.l[i] - d.c[i - 1])) : d.h[i] - d.l[i]); },
+  atr(d, n) { return TA.wilder(TA.tr(d), n, 0); },
+  macd(c, f, s, g) { const a = TA.ema(c, f), b = TA.ema(c, s), line = a.map((v, i) => v == null || b[i] == null ? null : v - b[i]), sig = TA.ema(line, g, line.findIndex(v => v != null));
+    return { line, sig, hist: line.map((v, i) => v == null || sig[i] == null ? null : v - sig[i]) }; },
+  roll(x, n, f) { return x.map((_, i) => i < n - 1 ? null : f(...x.slice(i - n + 1, i + 1))); },
+  stoch(d, n, m) { const hh = TA.roll(d.h, n, Math.max), ll = TA.roll(d.l, n, Math.min), k = d.c.map((c, i) => hh[i] == null ? null : hh[i] === ll[i] ? 50 : (c - ll[i]) / (hh[i] - ll[i]) * 100);
+    const from = k.findIndex(v => v != null), dd = TA.sma(k.map(v => v ?? 0), m).map((v, i) => i < from + m - 1 ? null : v); return { k, d: dd }; },
+  obv(d) { let s = 0; return d.c.map((c, i) => s += !i ? 0 : c > d.c[i - 1] ? d.v[i] : c < d.c[i - 1] ? -d.v[i] : 0); },
+  vwap(d, day) { let pv = 0, v = 0, cur = null; return d.c.map((c, i) => { const k = day(i); if (k !== cur) { cur = k; pv = v = 0; } pv += (d.h[i] + d.l[i] + c) / 3 * d.v[i]; v += d.v[i]; return v ? pv / v : null; }); },
+  supertrend(d, n, m) { const atr = TA.atr(d, n), up = [], dn = []; let fu = null, fl = null, dir = 1;
+    for (let i = 0; i < d.c.length; i++) { if (atr[i] == null) { up.push(null); dn.push(null); continue; }
+      const mid = (d.h[i] + d.l[i]) / 2, bu = mid + m * atr[i], bl = mid - m * atr[i], pc = d.c[i - 1];
+      fu = fu == null || bu < fu || pc > fu ? bu : fu; fl = fl == null || bl > fl || pc < fl ? bl : fl;
+      dir = d.c[i] > fu ? 1 : d.c[i] < fl ? -1 : dir; up.push(dir > 0 ? fl : null); dn.push(dir < 0 ? fu : null); }
+    return { up, dn }; },
+  heikin(d) { const o = [], h = [], l = [], c = []; for (let i = 0; i < d.c.length; i++) { c[i] = (d.o[i] + d.h[i] + d.l[i] + d.c[i]) / 4; o[i] = i ? (o[i - 1] + c[i - 1]) / 2 : (d.o[i] + d.c[i]) / 2; h[i] = Math.max(d.h[i], o[i], c[i]); l[i] = Math.min(d.l[i], o[i], c[i]); } return { ...d, o, h, l, c }; },
+};
+// Each indicator: label, default settings (p), where it draws (own pane or over the price) and its output lines.
+// An output is { n: legend name, d: values, c: colour, t: "line" | "hist", cs: per-bar colours, w: width, dash }.
+const GREEN = "rgba(46,166,107,.9)", RED = "rgba(229,83,75,.9)";
+const IND = {
+  sma: { name: "SMA", full: "Simple moving average", p: { n: 50 }, out: (d, p, c) => [{ n: `SMA ${p.n}`, d: TA.sma(d.c, p.n), c }] },
+  ema: { name: "EMA", full: "Exponential moving average", p: { n: 20 }, out: (d, p, c) => [{ n: `EMA ${p.n}`, d: TA.ema(d.c, p.n), c }] },
+  bb: { name: "Bollinger", full: "Bollinger bands", p: { n: 20, k: 2 }, out: (d, p, c) => { const m = TA.sma(d.c, p.n), s = TA.std(d.c, p.n);
+    return [{ n: "BB upper", d: m.map((v, i) => v == null ? null : v + p.k * s[i]), c }, { n: "mid", d: m, c, dash: true }, { n: "lower", d: m.map((v, i) => v == null ? null : v - p.k * s[i]), c }]; } },
+  supertrend: { name: "Supertrend", full: "Supertrend (trend-following stop)", p: { n: 10, k: 3 }, out: (d, p) => { const s = TA.supertrend(d, p.n, p.k);
+    return [{ n: "ST up", d: s.up, c: GREEN, w: 2, gaps: true }, { n: "ST down", d: s.dn, c: RED, w: 2, gaps: true }]; } },
+  vwap: { name: "VWAP", full: "VWAP (intraday only)", p: {}, intraday: true, out: (d, p, c) => [{ n: "VWAP", d: TA.vwap(d, i => Math.floor(d.t[i] / 86400)), c }] },
+  vol: { name: "Volume", full: "Volume", p: {}, out: d => [{ n: "Vol", t: "hist", vol: true, d: d.v, cs: d.c.map((c, i) => c >= d.o[i] ? "rgba(46,166,107,.45)" : "rgba(229,83,75,.45)") }] },
+  rsi: { name: "RSI", full: "RSI (relative strength index)", p: { n: 14 }, pane: true, lines: [30, 70], out: (d, p, c) => [{ n: `RSI ${p.n}`, d: TA.rsi(d.c, p.n), c }] },
+  macd: { name: "MACD", full: "MACD", p: { f: 12, s: 26, g: 9 }, pane: true, out: (d, p, c) => { const m = TA.macd(d.c, p.f, p.s, p.g);
+    return [{ n: "Hist", t: "hist", d: m.hist, cs: m.hist.map(v => v >= 0 ? "rgba(46,166,107,.6)" : "rgba(229,83,75,.6)") }, { n: "MACD", d: m.line, c }, { n: "Signal", d: m.sig, c: "#d9a441" }]; } },
+  stoch: { name: "Stochastic", full: "Stochastic oscillator", p: { n: 14, m: 3 }, pane: true, lines: [20, 80], out: (d, p, c) => { const s = TA.stoch(d, p.n, p.m); return [{ n: "%K", d: s.k, c }, { n: "%D", d: s.d, c: "#d9a441" }]; } },
+  atr: { name: "ATR", full: "ATR (average true range)", p: { n: 14 }, pane: true, out: (d, p, c) => [{ n: `ATR ${p.n}`, d: TA.atr(d, p.n), c }] },
+  obv: { name: "OBV", full: "On-balance volume", p: {}, pane: true, out: (d, p, c) => [{ n: "OBV", d: TA.obv(d), c, big: true }] },
+};
+const PLABEL = { n: "period", k: "×", f: "fast", s: "slow", g: "signal", m: "smooth" };
+const PALETTE = ["#4c9be8", "#d9a441", "#a78bfa", "#f472b6", "#34d399", "#fb923c", "#22d3ee"];
+const TFS = [["5m", "5m"], ["15m", "15m"], ["1h", "1h"], ["1d", "D"], ["1wk", "W"], ["1mo", "M"]];
+const DEFAULT_IND = [{ k: "vol", p: {} }, { k: "sma", p: { n: 50 }, c: "#4c9be8" }, { k: "sma", p: { n: 200 }, c: "#d9a441" }, { k: "rsi", p: { n: 14 }, c: "#a78bfa" }];
+const store = (k, v) => { try { if (v === undefined) return JSON.parse(localStorage.getItem(k)); localStorage.setItem(k, JSON.stringify(v)); } catch (e) { return null; } };
+
+async function chartView(sym) {
+  const S = STATE.cv || (STATE.cv = { tf: store("chartTf") || "1d", type: store("chartType") || "candles", log: false, ind: store("chartInd") || DEFAULT_IND, cache: {} });
+  sym = sym || store("chartSym") || "^NSEI";
+  S.ind = S.ind.filter(x => IND[x.k]);
+  view.innerHTML = `<div class="cvbar">
+      <input id="cvs" list="cvl" placeholder="Symbol" autocomplete="off" title="Type a name or ticker, then Enter" style="width:150px"><datalist id="cvl"></datalist>
+      <span class="tabs" id="cvtf">${TFS.map(([k, l]) => `<button data-tf="${k}">${l}</button>`).join("")}</span>
+      <select id="cvty" title="Chart type"><option value="candles">Candles</option><option value="heikin">Heikin Ashi</option><option value="bars">Bars</option><option value="line">Line</option><option value="area">Area</option></select>
+      <select id="cvadd"><option value="">+ Indicator</option>${Object.entries(IND).map(([k, v]) => `<option value="${k}">${v.full}</option>`).join("")}</select>
+      <button id="cvlvl" title="Then click the chart at the price where you want a horizontal line">+ Price level</button>
+      <button id="cvlog" title="Logarithmic price scale: equal percentage moves look equal">Log</button>
+      <button id="cvfit" title="Show all the candles">Fit</button><button id="cvfs">Full screen</button>
+      <a id="cvopen" class="note" style="margin-left:auto;color:var(--blue)"></a></div>
+    <div id="cvchips" class="cvchips"></div>
+    <div class="card cvcard" id="cvcard"><div id="cvleg" class="cvleg"></div><div id="lwc" class="lwc"><div class="spin">Loading candles…</div></div></div>
+    <p class="note" id="cvnote" style="margin-top:8px"></p>`;
+  const cs = $("#cvs"); cs.value = sym.replace(".NS", "");
+  let st; cs.oninput = () => { clearTimeout(st); st = setTimeout(async () => { if (!cs.value.trim()) return;
+    try { const r = await api("/api/search?q=" + encodeURIComponent(cs.value)); const dl = $("#cvl"); if (dl) dl.innerHTML = r.slice(0, 12).map(x => `<option value="${esc((x.short || x.symbol).replace(".NS", ""))}">${esc(x.name)}</option>`).join(""); } catch (e) {} }, 200); };
+  cs.onchange = cs.onkeydown = e => { if (e.type === "keydown" && e.key !== "Enter") return; const v = cs.value.trim(); if (v && v.toUpperCase() !== sym.replace(".NS", "")) location.hash = "#/chart/" + encodeURIComponent(v.toUpperCase()); };
+  let D = null, main = null, plots = [], adding = false;
+  const levels = () => store("chartLv:" + sym) || [];
+  const fmt = (v, big) => v == null ? "-" : big || Math.abs(v) >= 1e7 ? (v / 1e7).toFixed(2) + " Cr" : Math.abs(v) >= 1e5 ? (v / 1e5).toFixed(2) + " L" : num(v, 2);
+  const when = i => D.intraday ? new Date(D.t[i] * 1000).toISOString().slice(0, 16).replace("T", " ") : D.t[i];
+  const legend = i => { const el = $("#cvleg"); if (!el || !D) return; i = i == null || i < 0 || i >= D.t.length ? D.t.length - 1 : i;
+    const pc = i ? D.c[i - 1] : D.o[i], ch = D.c[i] / pc - 1;
+    el.innerHTML = `<div><b>${esc(D.name)}</b> <span class="muted">${esc(D.symbol)} · ${esc(TFS.find(t => t[0] === S.tf)[1])} · ${esc(when(i))}</span></div>
+      <div>O <b>${num(D.o[i])}</b> H <b>${num(D.h[i])}</b> L <b>${num(D.l[i])}</b> C <b>${num(D.c[i])}</b> ${spct(ch, 2)}</div>
+      <div class="cvvals">${plots.map(p => `<span style="color:${p.c || "var(--muted)"}">${esc(p.n)} ${fmt(p.d[i], p.vol || p.big)}</span>`).join("")}</div>`; };
+  const build = () => {
+    if (!D || !$("#lwc")) return;
+    const L = LightweightCharts, keep = STATE.lwc && STATE.lwcKey === sym + S.tf ? STATE.lwc.timeScale().getVisibleLogicalRange() : null;
+    if (STATE.lwc) STATE.lwc.remove();
+    $("#lwc").innerHTML = "";     // every indicator pane gets room: the chart grows past the window instead of squeezing the price
+    $("#lwc").style.minHeight = 420 + 130 * S.ind.filter(x => IND[x.k].pane).length + "px";
+    const chart = STATE.lwc = L.createChart($("#lwc"), { autoSize: true,
+      layout: { background: { type: L.ColorType.Solid, color: css("--panel") }, textColor: css("--muted"), fontFamily: "system-ui,sans-serif", panes: { separatorColor: css("--line"), enableResize: true } },
+      grid: { vertLines: { color: css("--grid") }, horzLines: { color: css("--grid") } }, crosshair: { mode: L.CrosshairMode.Normal },
+      rightPriceScale: { borderColor: css("--line") },
+      timeScale: { borderColor: css("--line"), timeVisible: D.intraday, secondsVisible: false, rightOffset: 6 } });
+    STATE.lwcKey = sym + S.tf;
+    const src = S.type === "heikin" ? TA.heikin(D) : D, up = css("--green"), dn = css("--red");
+    const ohlc = D.t.map((t, i) => ({ time: t, open: src.o[i], high: src.h[i], low: src.l[i], close: src.c[i] })), line = D.t.map((t, i) => ({ time: t, value: D.c[i] }));
+    main = S.type === "line" ? chart.addSeries(L.LineSeries, { color: css("--accent"), lineWidth: 2 })
+      : S.type === "area" ? chart.addSeries(L.AreaSeries, { lineColor: css("--accent"), topColor: "rgba(94,234,212,.28)", bottomColor: "rgba(94,234,212,0)", lineWidth: 2 })
+      : S.type === "bars" ? chart.addSeries(L.BarSeries, { upColor: up, downColor: dn })
+      : chart.addSeries(L.CandlestickSeries, { upColor: up, downColor: dn, borderUpColor: up, borderDownColor: dn, wickUpColor: up, wickDownColor: dn });
+    main.setData(S.type === "line" || S.type === "area" ? line : ohlc);
+    plots = []; let pane = 0;
+    S.ind.forEach(x => { const def = IND[x.k]; if (def.intraday && !D.intraday) return;
+      const at = def.pane ? ++pane : 0, quiet = { priceLineVisible: false, lastValueVisible: !!def.pane, crosshairMarkerVisible: false };
+      def.out(D, x.p, x.c).forEach((o, j) => { let s;
+        const pts = D.t.map((t, i) => o.d[i] == null ? (o.gaps ? { time: t } : null) : { time: t, value: o.d[i], ...(o.cs ? { color: o.cs[i] } : {}) }).filter(Boolean);
+        if (o.t === "hist") { s = chart.addSeries(L.HistogramSeries, { ...quiet, lastValueVisible: false, ...(o.vol ? { priceScaleId: "vol", priceFormat: { type: "volume" } } : {}) }, at);
+          if (o.vol) s.priceScale().applyOptions({ scaleMargins: { top: .82, bottom: 0 } }); }
+        else s = chart.addSeries(L.LineSeries, { ...quiet, color: o.c, lineWidth: o.w || 1.5, lineStyle: o.dash ? L.LineStyle.Dashed : L.LineStyle.Solid, ...(o.big ? { priceFormat: { type: "volume" } } : {}) }, at);
+        s.setData(pts);
+        if (!j) (def.lines || []).forEach(v => s.createPriceLine({ price: v, color: css("--muted"), lineWidth: 1, lineStyle: L.LineStyle.Dotted, axisLabelVisible: false }));
+        plots.push(o); }); });
+    chart.panes().forEach((p, i) => p.setStretchFactor(i ? 1 : 3.2));
+    // Log scale for the price pane only (oscillators go below zero). Set after the other panes exist: a pane made later would inherit it.
+    if (S.log) main.priceScale().applyOptions({ mode: L.PriceScaleMode.Logarithmic });
+    levels().forEach(v => main.createPriceLine({ price: v, color: css("--amber"), lineWidth: 1, lineStyle: L.LineStyle.Dashed, axisLabelVisible: true }));
+    const n = D.t.length; chart.timeScale().setVisibleLogicalRange(keep || { from: Math.max(0, n - 190), to: n + 6 });
+    chart.subscribeCrosshairMove(e => legend(e.logical == null ? null : Math.round(e.logical)));
+    chart.subscribeClick(e => { if (!adding || !e.point || (e.paneIndex ?? 0) !== 0) return; const v = main.coordinateToPrice(e.point.y); if (v == null) return;
+      store("chartLv:" + sym, [...levels(), +v.toFixed(2)].sort((a, b) => a - b)); adding = false; chips(); build(); });
+    legend();
+  };
+  const chips = () => {
+    store("chartInd", S.ind);
+    $("#cvlvl").classList.toggle("on", adding); $("#cvlvl").textContent = adding ? "Click on the chart…" : "+ Price level";
+    $("#cvlog").classList.toggle("on", S.log);
+    $("#cvtf").querySelectorAll("button").forEach(b => b.classList.toggle("on", b.dataset.tf === S.tf));
+    $("#cvchips").innerHTML = S.ind.map((x, i) => { const def = IND[x.k], off = def.intraday && D && !D.intraday;
+      return `<span class="chip${off ? " off" : ""}" title="${esc(def.full)}${off ? ": shown on 5m, 15m and 1h only" : ""}">${x.c ? `<input type="color" value="${x.c}" data-i="${i}" title="Colour">` : ""}${def.name}
+        ${Object.keys(x.p).map(k => `<label>${PLABEL[k]}<input type="number" min="1" max="500" step="${k === "k" ? .5 : 1}" value="${x.p[k]}" data-i="${i}" data-p="${k}"></label>`).join("")}<button class="link" data-rm="${i}" title="Remove">×</button></span>`; }).join("")
+      + levels().map((v, i) => `<span class="chip lv" title="Your price level">― ${num(v)}<button class="link" data-lv="${i}" title="Remove">×</button></span>`).join("")
+      + (S.ind.length || levels().length ? "" : `<span class="note">No indicators. Add one from the “+ Indicator” menu.</span>`);
+  };
+  const load = async () => {
+    const key = sym + "|" + S.tf, token = STATE.cvLoad = Symbol();
+    try { D = S.cache[key] || (S.cache[key] = await api(`/api/candles/${encodeURIComponent(sym)}?tf=${S.tf}`)); }
+    catch (e) { if (STATE.cvLoad === token && $("#lwc") && !e.auth) { D = null; $("#lwc").innerHTML = `<div class="spin neg">${esc(e.message)}</div>`; $("#cvleg").innerHTML = ""; } return; }
+    if (STATE.cvLoad !== token || !$("#lwc")) return;
+    sym = D.symbol; store("chartSym", sym);
+    const o = $("#cvopen"); o.href = "#/stock/" + encodeURIComponent(sym); o.textContent = sym.startsWith("^") ? "" : "Signals and fundamentals for " + sym.replace(".NS", "") + " →";
+    $("#cvnote").textContent = `${D.t.length} candles from Yahoo Finance${D.mode === "demo" ? " (demo: made-up prices)" : ""}, delayed by 15 minutes or more${D.intraday ? "; times are exchange local time. Yahoo keeps about a month of 5-minute, 60 days of 15-minute and a year of hourly candles" : "; daily prices are adjusted for splits and dividends"}. Scroll to zoom, drag to pan, drag the line between panes to resize them. Indicators and price levels are saved in this browser.`;
+    chips(); build();
+  };
+  $("#cvty").value = S.type;
+  $("#cvty").onchange = e => { S.type = e.target.value; store("chartType", S.type); build(); };
+  $("#cvtf").onclick = e => { const tf = e.target.dataset.tf; if (!tf || tf === S.tf) return; S.tf = tf; store("chartTf", tf); chips(); load(); };
+  $("#cvadd").onchange = e => { const k = e.target.value; e.target.value = ""; if (!k) return;
+    const used = new Set(S.ind.map(x => x.c)); S.ind.push({ k, p: { ...IND[k].p }, ...(k === "vol" || k === "supertrend" ? {} : { c: PALETTE.find(c => !used.has(c)) || PALETTE[S.ind.length % PALETTE.length] }) }); chips(); build(); };
+  $("#cvlvl").onclick = () => { adding = !adding; chips(); };
+  $("#cvlog").onclick = () => { S.log = !S.log; chips(); build(); };
+  $("#cvfit").onclick = () => STATE.lwc && STATE.lwc.timeScale().fitContent();
+  $("#cvfs").onclick = () => document.fullscreenElement ? document.exitFullscreen() : $("#cvcard").requestFullscreen?.();
+  $("#cvchips").onclick = e => { const rm = e.target.dataset.rm, lv = e.target.dataset.lv;
+    if (rm != null) { S.ind.splice(+rm, 1); chips(); build(); }
+    if (lv != null) { store("chartLv:" + sym, levels().filter((_, i) => i !== +lv)); chips(); build(); } };
+  $("#cvchips").onchange = e => { const x = S.ind[+e.target.dataset.i]; if (!x) return;
+    if (e.target.type === "color") x.c = e.target.value; else { const v = +e.target.value; if (!(v > 0)) return chips(); x.p[e.target.dataset.p] = e.target.dataset.p === "k" ? v : Math.round(v); }
+    store("chartInd", S.ind); build(); };
+  STATE.onTheme = build;
+  chips();
+  await load();
 }
 
 // ---------------------------------------------------------------- watchlist
@@ -855,6 +1022,10 @@ function learnView() {
     ["R (risk unit)", "The amount you lose if the stop is hit. A trade that makes twice that is +2R. An edge means the average trade is above 0R after costs."],
     ["IPO and GMP", "An IPO is a company selling shares to the public for the first time. GMP (grey market premium) is what unofficial traders pay over the issue price before listing: a hint about the listing price, never a promise. The IPOs tab turns it into profit per lot and an apply / avoid view."],
     ["Allotment", "When an IPO gets more bids than shares, retail applicants are picked by lottery and get one lot or nothing. Your money is only blocked in your bank account until then."],
+    ["Candlestick", "One candle shows a period's open, high, low and close. Green closed above its open, red below. The Charts tab draws them from 5 minutes to monthly and lets you add indicators."],
+    ["Bollinger bands", "A 20-period average with a band two standard deviations either side. Price near the upper band is stretched, near the lower band beaten down; narrow bands mean a quiet market."],
+    ["Supertrend", "A trailing line built from ATR: below the price in an uptrend, above it in a downtrend. A flip is a trend-change hint, and it whipsaws in sideways markets."],
+    ["VWAP", "Volume-weighted average price for the day. Intraday traders treat price above VWAP as buyers in control."],
     ["ETF", "Exchange-traded fund: a basket (an index, a sector, gold…) that trades like a share. Buy it for the basket, judge it on cost, tracking and liquidity, not on company fundamentals."],
     ["Core vs satellite", "Core = broad index ETFs you hold for decades. Satellite = sector, factor, international or commodity tilts you add deliberately and keep small."]];
   view.innerHTML = `<h2>Learn: how to become a good investor</h2><p class="sub">The app shows evidence; these habits decide whether you profit from it.</p>

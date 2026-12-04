@@ -293,6 +293,7 @@ def _demo_history(sym: str, years: int) -> pd.DataFrame:
     hi = close * (1 + np.abs(rng.normal(0, 0.007, n)))
     lo = close * (1 - np.abs(rng.normal(0, 0.007, n)))
     op = np.r_[close[0], close[:-1]] * (1 + rng.normal(0, 0.003, n))
+    hi, lo = np.maximum(hi, op), np.minimum(lo, op)      # a candle's open must sit inside its high-low range
     vol = rng.integers(5e5, 5e6, n).astype(float)
     df = pd.DataFrame({"Open": op, "High": hi, "Low": lo, "Close": close, "Volume": vol}, index=idx)
     return df.iloc[-252 * years:]
@@ -335,6 +336,52 @@ def get_history(sym: str, years: int = 5) -> pd.DataFrame:
     if hit is not None:
         return hit
     df = _demo_history(sym, years) if mode() == "demo" else _live_history(sym, years)
+    if not df.empty:
+        cache_put(key, df)
+    return df
+
+
+INTRADAY = {"5m": ("5m", "1mo", 75), "15m": ("15m", "60d", 25), "1h": ("60m", "1y", 7)}   # chart timeframe -> Yahoo interval, window, bars per session
+INTRADAY_TTL = 10 * 60
+
+
+def _demo_intraday(sym: str, tf: str) -> pd.DataFrame:
+    """Made-up intraday candles that stay inside each demo day's open/high/low/close."""
+    step, _, per_day = INTRADAY[tf]
+    mins = int(step[:-1])
+    days = get_history(sym, 1).iloc[-{"5m": 20, "15m": 60, "1h": 250}[tf]:]
+    rng, rows, idx = _rng(f"{sym}|{tf}"), [], []
+    for day, d in days.iterrows():
+        path = np.linspace(d.Open, d.Close, per_day + 1) + rng.normal(0, (d.High - d.Low) / 6, per_day + 1)
+        path[0], path[-1] = d.Open, d.Close
+        path = np.clip(path, d.Low, d.High)
+        for k in range(per_day):
+            o, c = path[k], path[k + 1]
+            w = abs(rng.normal(0, (d.High - d.Low) / 12))
+            rows.append((o, min(max(o, c) + w, d.High), max(min(o, c) - w, d.Low), c, d.Volume / per_day))
+            idx.append(day + pd.Timedelta(hours=9, minutes=15 + mins * k))
+    return pd.DataFrame(rows, columns=["Open", "High", "Low", "Close", "Volume"], index=pd.DatetimeIndex(idx))
+
+
+def get_intraday(sym: str, tf: str) -> pd.DataFrame:
+    """5-minute, 15-minute or hourly candles for the chart page, indexed by exchange-local time. Yahoo keeps about a
+    month of 5m, 60 days of 15m and two years of hourly bars; they are delayed like every other Yahoo price."""
+    key = f"hist_{mode()}_{sym}_{tf}"           # "hist_" so data.invalidate(kinds=("hist",)) clears these too
+    hit = cache_get(key, INTRADAY_TTL)
+    if hit is not None:
+        return hit
+    if mode() == "demo":
+        df = _demo_intraday(sym, tf)
+    else:
+        iv, period, _ = INTRADAY[tf]
+        yf = _yf()
+        df = _retry(lambda: yf.Ticker(sym).history(period=period, interval=iv, auto_adjust=True))
+        if df is None or df.empty:
+            return pd.DataFrame()
+        df = df[["Open", "High", "Low", "Close", "Volume"]].dropna(subset=["Close"])
+        idx = pd.DatetimeIndex(df.index)
+        df.index = idx.tz_localize(None) if idx.tz is not None else idx      # keep the exchange's wall-clock time
+        df = df[~df.index.duplicated(keep="last")]
     if not df.empty:
         cache_put(key, df)
     return df
