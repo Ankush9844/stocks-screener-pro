@@ -1,4 +1,5 @@
 import json, os, math, time
+import pytest
 import numpy as np, pandas as pd
 from fastapi.testclient import TestClient
 from app import analysis, data, universe
@@ -344,3 +345,20 @@ def test_equity_metrics_tolerate_bad_start():
     m = analysis.metrics_from_equity(bad)
     assert m["cagr"] is not None and math.isfinite(m["cagr"]) and m["total_return"] is not None
     assert analysis.metrics_from_equity(pd.Series([0.0, 0.0], index=idx[:2]))["cagr"] is None
+
+
+def test_candles_endpoint_all_timeframes():
+    day = c.get("/api/candles/TCS").json()
+    n = len(day["t"])
+    assert day["symbol"] == "TCS.NS" and day["tf"] == "1d" and not day["intraday"] and n > 2000 and all(len(day[k]) == n for k in "ohlcv")
+    assert all(l <= min(o, cl) and h >= max(o, cl) for o, h, l, cl in zip(day["o"], day["h"], day["l"], day["c"]))
+    wk, mo = c.get("/api/candles/TCS?tf=1wk").json(), c.get("/api/candles/TCS?tf=1mo").json()
+    assert n / 5.2 < len(wk["t"]) < n / 4.5 and 114 <= len(mo["t"]) <= 122 and wk["t"] == sorted(wk["t"])
+    assert mo["c"][-1] == day["c"][-1] and mo["h"][-1] == max(h for t, h in zip(day["t"], day["h"]) if t[:7] == mo["t"][-1][:7])
+    assert sum(mo["v"]) == pytest.approx(sum(day["v"]), rel=1e-6)
+    for tf, per_day in (("5m", 75), ("15m", 25), ("1h", 7)):
+        d = c.get(f"/api/candles/TCS?tf={tf}").json()
+        assert d["intraday"] and len(d["t"]) % per_day == 0 and d["t"] == sorted(set(d["t"])) and isinstance(d["t"][0], int)
+        assert time.gmtime(d["t"][0])[3:5] == (9, 15)            # exchange wall-clock time, so the axis reads 09:15
+    assert c.get("/api/candles/TCS?tf=2h").status_code == 400
+    assert c.get("/api/candles/%5ENSEI").json()["name"] == "Nifty 50"
