@@ -70,3 +70,6 @@ button:disabled{opacity:.6;cursor:default}
 tr.me td{background:rgba(94,234,212,.06)}
 td.pos{color:var(--green)}td.neg{color:var(--red)}
 .sig.CORE{background:rgba(76,155,232,.16);color:var(--blue)}.sig.SATELLITE{background:rgba(167,139,250,.18);color:#8b7cf6}.sig.CASH{background:var(--panel2);color:var(--muted)}
+.sig.APPLY{background:rgba(46,166,107,.18);color:var(--green)}.sig.AVOID{background:rgba(229,83,75,.18);color:var(--red)}.sig.MAYBE{background:rgba(217,164,65,.16);color:var(--amber)}.sig.WAIT{background:var(--panel2);color:var(--muted)}
+tr.ipod>td{white-space:normal;text-align:left;background:var(--bg);padding:14px}tr.ipod:hover{background:none}tr.ipod .kv span,tr.ipod li{white-space:normal}
+tr.ipod table td,tr.ipod table th{padding:5px 8px}code{background:var(--panel2);border:1px solid var(--line);border-radius:4px;padding:0 4px;font-size:12px}

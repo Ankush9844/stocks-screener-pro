@@ -10,7 +10,7 @@ from fastapi import Body, Depends, FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
-from . import analysis, data, mf, supa, swing, universe
+from . import analysis, data, ipo, mf, supa, swing, universe
 
 ACCESS_COOKIE, REFRESH_COOKIE = "sp_at", "sp_rt"
 
@@ -601,6 +601,10 @@ def _state_save(name, obj):
     _save(name, obj)
 
 
+if supa.shared():     # serverless hosts lose the disk cache at every cold start; the IPO service allows 10 calls a day
+    ipo.remote = (lambda: supa.state_get("ipo_calendar", None), lambda v: supa.state_put("ipo_calendar", v))
+
+
 @app.get("/api/watchlist")
 def get_watchlist(request: Request):
     user = request.state.user
@@ -741,6 +745,25 @@ def mf_sip(code: int, monthly: float = 10000, years: int = Query(5, ge=1, le=15)
         return ok(mf.sip(code, monthly, years))
     except Exception as e:
         raise HTTPException(502, f"SIP calc failed: {e}")
+
+
+# ------------------------------------------------------------------ IPO desk
+@app.get("/api/ipo")
+def ipo_board(refresh: bool = False):
+    """Open, upcoming, awaiting-listing and recently listed IPOs, each with its verdict and profit per lot."""
+    try:
+        return ok(ipo.board(refresh))
+    except ipo.IpoError as e:
+        raise HTTPException(502, str(e))
+
+
+@app.get("/api/ipo/{slug}")
+def ipo_detail(slug: str):
+    """Category-wise subscription for one issue (one request to the data service, cached)."""
+    try:
+        return ok(ipo.detail(slug))
+    except ipo.IpoError as e:
+        raise HTTPException(502, str(e))
 
 
 # ------------------------------------------------------------------ static frontend

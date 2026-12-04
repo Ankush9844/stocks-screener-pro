@@ -161,6 +161,7 @@ async function route() {
     else if (page === "watchlist") await watchlistView();
     else if (page === "portfolio") await portfolioView();
     else if (page === "backtest") await backtestView();
+    else if (page === "ipo") await ipoView();
     else if (page === "swing") await swingView();
     else if (page === "funds") await fundsView();
     else if (page === "learn") learnView();
@@ -615,6 +616,106 @@ async function backtestView() {
   $("#brun").onclick = () => { killCharts(); run(); }; run();
 }
 
+// ---------------------------------------------------------------- IPO desk
+// Open, upcoming and recently listed IPOs. For each issue that can still be applied for: a rule-based verdict on listing
+// gains, the profit on one lot at the grey-market price, what-if scenarios and a rough chance of allotment.
+const dm = s => s ? new Date(s + "T00:00:00").toLocaleDateString("en-IN", { day: "2-digit", month: "short" }) : "TBA";
+const smoney = x => x == null ? "-" : `<span class="${x >= 0 ? "pos" : "neg"}">${x >= 0 ? "+" : "−"}${money(Math.abs(x))}</span>`;
+const times = x => x == null ? "-" : num(x, x >= 10 ? 1 : 2) + "x";
+async function ipoView(refresh) {
+  spin("Loading IPOs…");
+  const d = await api("/api/ipo" + (refresh ? "?refresh=true" : ""));
+  const P = STATE.ipo || (STATE.ipo = { board: "", open: null, apps: 1, detail: {} });
+  const R = d.rules, all = [...d.open, ...d.upcoming, ...d.closed, ...d.listed], by = Object.fromEntries(all.map(r => [r.slug, r]));
+  const band = r => r.price_max == null ? "TBA" : r.price_min && r.price_min !== r.price_max ? `${num(r.price_min, 0)}–${num(r.price_max, 0)}` : num(r.price_max, 0);
+  const name = r => `<td><b>${esc(r.name)}</b> <span class="muted">${esc(r.sector || "")}</span></td><td class="muted">${r.board === "SME" ? "SME" : "Main"}</td>`;
+  const gmp = r => r.gmp == null ? `<td class="muted">no quote</td>` : `<td title="Updated ${esc(r.gmp_updated_label || "?")}">₹${num(r.gmp, r.gmp % 1 ? 1 : 0)} ${spct(r.gmp_pct)}</td>`;
+  const est = r => `<td>${r.plan ? num(r.plan.listing, 0) : "-"}</td>`, net = r => `<td>${r.plan ? smoney(r.plan.net) : "-"}</td>`;
+  const verd = r => `<td>${r.verdict ? `<span class="sig ${r.verdict}">${r.verdict}</span>` : ""}</td>`;
+  const left = r => r.days_to_close == null ? "" : r.days_to_close <= 0 ? ` <span class="neg">last day</span>` : ` <span class="muted">${r.days_to_close}d left</span>`;
+  const T = {
+    open: ["Open now: you can apply today", "No IPO is open for bidding today.",
+      ["Issue", "Board", "Closes", "Price band ₹", "Minimum", "GMP", "Est. listing", "Subscribed", "Profit / lot", "Verdict"],
+      r => `${name(r)}<td>${dm(r.close_date)}${left(r)}</td><td>${band(r)}</td><td>${money(r.min_investment)}</td>${gmp(r)}${est(r)}<td>${times(r.subscription)}</td>${net(r)}${verd(r)}`],
+    upcoming: ["Upcoming", "No upcoming IPO has been announced.",
+      ["Issue", "Board", "Opens", "Price band ₹", "Minimum", "GMP", "Est. listing", "Profit / lot", "Verdict"],
+      r => `${name(r)}<td>${r.dates_tba ? `<span class="muted">dates TBA</span>` : dm(r.open_date) + " – " + dm(r.close_date)}</td><td>${band(r)}</td><td>${money(r.min_investment)}</td>${gmp(r)}${est(r)}${net(r)}${verd(r)}`],
+    closed: ["Bidding closed: waiting for allotment and listing", "Nothing is between closing and listing right now.",
+      ["Issue", "Board", "Allotment", "Listing", "Issue price ₹", "GMP", "Est. listing", "Subscribed", "Profit / lot if allotted"],
+      r => `${name(r)}<td>${dm(r.allotment_date)}</td><td>${dm(r.listing_date)}</td><td>${num(r.price, 0)}</td>${gmp(r)}${est(r)}<td>${times(r.subscription)}</td>${net(r)}`],
+    listed: ["Recently listed: what actually happened", "No listings in the data window.",
+      ["Issue", "Board", "Listed", "Issue price ₹", "Listing price", "Listing gain", "Profit / lot", "Subscribed", "Price now", "Since issue"],
+      r => `${name(r)}<td>${dm(r.listing_date)}</td><td>${num(r.price, 0)}</td><td>${num(r.listing_price)}</td><td>${spct(r.listing_gain)}</td>${net(r)}<td>${times(r.subscription)}</td><td>${num(r.cmp)}</td><td>${spct(r.current_gain)}</td>`],
+  };
+  const tr = d.track, trk = t => t.n ? `${Math.round(t.positive * t.n)} of ${t.n} listed above the issue price · median ${spct(t.median)} · best ${spct(t.best, 0)} · worst ${spct(t.worst, 0)}` : "no listings in the data window";
+  const section = k => { const [title, empty, cols, cells] = T[k], rows = d[k].filter(r => !P.board || r.board === P.board);
+    return `<h3 style="margin-top:18px">${title} <span class="muted">(${rows.length})</span></h3>` + (rows.length ? `<div class="tablewrap" style="max-height:none"><table><thead><tr>${cols.map(c => `<th style="cursor:default">${c}</th>`).join("")}</tr></thead><tbody>
+      ${rows.map(r => `<tr class="click${P.open === r.slug ? " me" : ""}" data-ipo="${esc(r.slug)}">${cells(r)}</tr>${P.open === r.slug ? `<tr class="ipod"><td colspan="${cols.length}">${detail(r)}</td></tr>` : ""}`).join("")}</tbody></table></div>` : `<div class="card neu">${empty}</div>`); };
+  const chance = r => { const x = P.detail[r.slug], sub = x?.retail ?? r.subscription, n = Math.max(1, Math.round(+P.apps || 1));
+    if (!r.plan || sub == null) return `<p class="neu">Needs a grey-market quote and a subscription figure, so check back once bidding is under way.</p>`;
+    const p = sub > 1 ? 1 / sub : 1, any = 1 - Math.pow(1 - p, n);
+    return `<div class="kv"><span>${x?.retail != null ? "Retail subscription" : "Overall subscription (retail not loaded)"}</span><span>${times(sub)}</span>
+      <span>Chance per application</span><span>${pct(p, p < .1 ? 1 : 0)}</span><span>Chance of at least one lot from ${n} application${n > 1 ? "s" : ""}</span><span>${pct(any, any < .1 ? 1 : 0)}</span>
+      <span>Profit if one lot is allotted</span><span>${smoney(r.plan.net)}</span><span><b>Average profit over many such IPOs</b></span><span><b>${smoney(n * p * r.plan.net)}</b></span></div>`; };
+  const detail = r => { const p = r.plan, x = P.detail[r.slug];
+    return `<div class="grid g3">
+    <div class="card">${r.verdict ? `<div style="display:flex;justify-content:space-between;align-items:center"><h3 style="margin:0">Apply for listing gains?</h3><span class="sig ${r.verdict}">${r.verdict}</span></div>
+        <div class="note">Confidence: <b>${esc(r.confidence)}</b></div><ul class="reasons">${r.reasons.map(([t, tx]) => `<li class="${t}">${esc(tx)}</li>`).join("")}</ul>`
+      : r.status === "closed" ? `<h3>Bidding is over</h3><p class="note">Allotment is due on <b>${dm(r.allotment_date)}</b> and listing on <b>${dm(r.listing_date)}</b>. If you applied, check the registrar's allotment page that evening; money for shares you did not get is unblocked automatically.</p>
+        <p class="note">${r.gmp == null ? "There is no grey-market quote." : r.gmp > 0 ? `The grey market currently prices the listing ${pct(r.gmp_pct)} above the issue price. Decide before listing day whether you will sell at the open or hold, and at what price you would change your mind.` : "The grey market currently expects a listing at or below the issue price. If you are allotted, decide beforehand how much loss you will accept before selling."}</p>`
+      : `<h3>How it listed</h3><p class="note">Opened at ₹${num(r.listing_price)} on ${dm(r.listing_date)}, ${spct(r.listing_gain)} against the issue price of ₹${num(r.price, 0)}. Now ₹${num(r.cmp)}, ${spct(r.current_gain)} since issue.</p>`}
+      <div class="kv" style="margin-top:10px"><span>Opens – closes</span><span>${dm(r.open_date)} – ${dm(r.close_date)}</span><span>Allotment</span><span>${dm(r.allotment_date)}</span><span>Listing</span><span>${dm(r.listing_date)}</span>
+        <span>Issue size</span><span>${r.issue_size == null ? "-" : "₹" + num(r.issue_size, 0) + " Cr"}</span><span>Lot size</span><span>${num(r.lot_size, 0)} shares</span>
+        ${r.gmp != null ? `<span>GMP updated</span><span>${esc(r.gmp_updated_label || "-")}</span>` : ""}</div>
+      <p class="note" style="margin-top:8px"><a href="${esc(r.url)}" target="_blank" rel="noopener" style="color:var(--blue)">Company, financials and prospectus on IPO Guru ↗</a></p></div>
+    <div class="card"><h3>${r.status === "listed" ? "One lot, sold at the listing price" : "If you are allotted one lot"}</h3>
+      ${p ? `<div class="kv"><span>You pay (${num(r.lot_size, 0)} × ₹${num(r.price, 0)})</span><span>${money(p.invested)}</span><span>${r.status === "listed" ? "Listing price" : "Listing at issue price + GMP"}</span><span>₹${num(p.listing)}</span>
+        <span>Gross profit</span><span>${smoney(p.gross)}</span><span>Selling charges</span><span>${money(p.costs)}</span><span><b>Net profit</b></span><span><b>${smoney(p.net)}</b> <span class="muted">${spct(p.return)}</span></span>
+        <span>After ${pct(R.stcg, 0)} short-term gains tax</span><span>${smoney(p.after_tax)}</span></div>` : `<p class="neu">Needs a price band, a lot size and a grey-market quote.</p>`}
+      ${r.scenarios ? `<table style="margin-top:10px"><thead><tr><th style="cursor:default">What if it…</th><th style="cursor:default">Lists at</th><th style="cursor:default">Net / lot</th></tr></thead><tbody>
+        ${r.scenarios.map(s => `<tr><td style="white-space:normal">${esc(s.label)}</td><td>${num(s.listing)}</td><td>${smoney(s.net)}</td></tr>`).join("")}</tbody></table>` : ""}</div>
+    <div class="card"><h3>Will you get any shares? (rough)</h3>
+      ${r.status === "listed" ? `<p class="note">It was subscribed ${times(r.subscription)} overall. In a heavily oversubscribed issue most retail applicants got nothing, so the profit per lot above went only to the few who were allotted.</p>` : `
+      <div class="filters" style="margin-bottom:8px"><label>Applications (one per PAN / demat account)<input id="ipon" type="number" min="1" max="20" value="${P.apps}" style="width:90px"></label>
+        ${x ? "" : `<button id="ipox" data-slug="${esc(r.slug)}" title="Reads retail, NII and QIB subscription for this issue">Load retail subscription</button>`}</div>
+      <div id="ipoc">${chance(r)}</div>
+      ${x ? `<p class="note" style="margin-top:8px">Retail ${times(x.retail)} · NII ${times(x.nii)} · QIB ${times(x.qib)}${x.updated_label ? ` · ${esc(x.updated_label)}` : ""}</p>` : `<div id="ipoxe" class="note" style="margin-top:8px">${d.source === "live" ? "Loading the retail figure uses one of the day's data requests." : ""}</div>`}
+      <p class="note">Chance ≈ 1 ÷ subscription once the issue is oversubscribed: retail allotment is then a lottery of one lot per applicant. Applying for more lots from one account does not improve it; separate accounts of family members do.</p>`}</div></div>`; };
+  const draw = () => {
+    view.innerHTML = `<h2>IPOs</h2><p class="sub">Mainboard and SME public issues: what is open, what is coming, and how recent listings turned out. Click an issue for the verdict, the profit on one lot and your chance of allotment.</p>
+    ${d.source === "sample" ? `<div class="warn"><b>Sample data, not real IPOs</b> (${esc(d.reason)}). For live issues: get a free key at <a href="https://www.ipoguru.in/developer/login" target="_blank" rel="noopener" style="color:inherit">ipoguru.in/developer</a>, put <code>IPOGURU_API_KEY=your_key</code> in the <code>.env</code> file (on Vercel: Project Settings › Environment Variables) and restart.</div>` : ""}
+    ${d.stale ? `<div class="warn">Showing the last saved copy from ${esc(d.fetched_at)}. ${esc(d.stale)}</div>` : ""}
+    <div class="grid g4" style="margin-bottom:14px">
+      <div class="card stat"><div class="l">Open now</div><div class="v">${d.open.length}</div><div class="note">${d.open.filter(r => r.verdict === "APPLY").length} rated APPLY</div></div>
+      <div class="card stat"><div class="l">Upcoming</div><div class="v">${d.upcoming.length}</div><div class="note">${d.upcoming.filter(r => !r.dates_tba).length} with dates</div></div>
+      <div class="card stat"><div class="l">Waiting to list</div><div class="v">${d.closed.length}</div><div class="note">${d.closed.filter(r => r.gmp > 0).length} with a positive premium</div></div>
+      <div class="card stat"><div class="l">Listed above issue price</div><div class="v">${tr.all.n ? pct(tr.all.positive, 0) : "-"}</div><div class="note">${tr.all.n ? `of ${tr.all.n} recent listings · median ${spct(tr.all.median)}` : "no recent listings"}</div></div></div>
+    <div class="filters"><label>Board<select id="ipob"><option value="">Mainboard + SME</option><option>Mainboard</option><option>SME</option></select></label>
+      <button id="ipor" title="Read the calendar again (at most once every 15 minutes)">Refresh</button>
+      <span class="note" style="align-self:center">As of ${esc(d.fetched_at)}${d.remaining != null ? ` · ${num(d.remaining, 0)} data requests left today` : ""}</span></div>
+    ${["open", "upcoming", "closed", "listed"].map(section).join("")}
+    <div class="grid g2" style="margin-top:18px"><div class="card"><h3>How the verdict is decided</h3><ul class="reasons">
+      <li class="pos"><b>APPLY:</b> grey-market premium of at least ${pct(R.apply_gmp.Mainboard, 0)} (${pct(R.apply_gmp.SME, 0)} for SME), or at least ${pct(R.ok_gmp, 0)} with the issue subscribed ${R.hot_sub}x or more.</li>
+      <li class="neu"><b>MAYBE:</b> a moderate premium (${pct(R.ok_gmp, 0)} to ${pct(R.apply_gmp.Mainboard, 0)}), or a good one let down by weak last-day demand or a quote more than three days old.</li>
+      <li class="neg"><b>AVOID:</b> premium under ${pct(R.ok_gmp, 0)} without strong demand, under ${pct(R.thin_gmp, 0)} in any case, or under ${R.weak_sub}x subscribed on the last day.</li>
+      <li class="neu"><b>WAIT:</b> no dates, price band or grey-market quote yet.</li>
+      <li class="neu"><b>Recent listings</b> — Mainboard: ${trk(tr.Mainboard)}. SME: ${trk(tr.SME)}.</li></ul></div>
+    <div class="card"><h3>Read this before applying</h3><ul class="reasons">${d.notes.map(n => `<li class="neg">${esc(n)}</li>`).join("")}</ul></div></div>
+    <p class="note" style="margin-top:12px">IPO data by <a href="${esc(d.credit.url)}" target="_blank" rel="noopener" style="color:var(--blue)">${esc(d.credit.text)}</a>${d.source === "sample" ? " once a key is set; the issues above are made up" : ""}. Verdicts and profit figures are this app's own rules applied to that data, not IPO Guru's view and not investment advice.</p>`;
+    $("#ipob").value = P.board;
+    $("#ipob").onchange = e => { P.board = e.target.value; draw(); };
+    $("#ipor").onclick = () => ipoView(true);
+    const n = $("#ipon"); if (n) n.oninput = () => { P.apps = n.value; $("#ipoc").innerHTML = chance(by[P.open]); };
+    const x = $("#ipox"); if (x) x.onclick = async () => { x.disabled = true; const slug = x.dataset.slug;
+      try { P.detail[slug] = await api("/api/ipo/" + encodeURIComponent(slug)); if (P.open === slug && $("#ipob")) draw(); }
+      catch (e) { const el = $("#ipoxe"); if (el && !e.auth) { el.className = "neg"; el.textContent = e.message; } x.disabled = false; } };
+  };
+  if (P.open && !by[P.open]) P.open = null;
+  draw();
+  view.onclick = e => { if (e.target.closest(".ipod")) return; const t = e.target.closest("tr[data-ipo]"); if (!t) return;
+    P.open = P.open === t.dataset.ipo ? null : t.dataset.ipo; draw(); };
+}
+
 // ---------------------------------------------------------------- swing lab
 // Today's setups (breakout, pullback, oversold bounce) with a sized trade plan, a market check, and the Time Machine,
 // which replays each setup on past candles and says in plain words whether it found an edge.
@@ -752,6 +853,8 @@ function learnView() {
     ["XIRR", "Annualised return that accounts for the timing of each SIP instalment."],
     ["Swing trade", "A trade held for days to weeks. The Swing lab sizes each one so a stopped-out trade costs a fixed small share of your capital (1% by default), and its Time Machine checks the setup on past prices first."],
     ["R (risk unit)", "The amount you lose if the stop is hit. A trade that makes twice that is +2R. An edge means the average trade is above 0R after costs."],
+    ["IPO and GMP", "An IPO is a company selling shares to the public for the first time. GMP (grey market premium) is what unofficial traders pay over the issue price before listing: a hint about the listing price, never a promise. The IPOs tab turns it into profit per lot and an apply / avoid view."],
+    ["Allotment", "When an IPO gets more bids than shares, retail applicants are picked by lottery and get one lot or nothing. Your money is only blocked in your bank account until then."],
     ["ETF", "Exchange-traded fund: a basket (an index, a sector, gold…) that trades like a share. Buy it for the basket, judge it on cost, tracking and liquidity, not on company fundamentals."],
     ["Core vs satellite", "Core = broad index ETFs you hold for decades. Satellite = sector, factor, international or commodity tilts you add deliberately and keep small."]];
   view.innerHTML = `<h2>Learn: how to become a good investor</h2><p class="sub">The app shows evidence; these habits decide whether you profit from it.</p>
@@ -763,7 +866,7 @@ function learnView() {
   <li class="neu"><b>Short term:</b> RSI, MACD, Bollinger bands and trend. Lowest reliability.</li>
   <li class="neg"><b>Limits:</b> free data can be stale or wrong; fundamentals are trailing; fair value is assumption-driven; nothing here sees news, management quality, regulation or fraud. Always read the company's latest results and annual report before putting real money in.</li>
   <li class="neg"><b>Tax &amp; costs</b> (STCG/LTCG, brokerage) reduce returns and are not modelled in signals.</li>
-  <li class="neu"><b>Where the data comes from:</b> the Nifty 500 list is NSE's official constituent file; prices, ratios, statements, analyst targets, earnings dates, dividends and news come from Yahoo Finance; mutual fund NAVs from AMFI. Where Yahoo lacks a ratio, the app rebuilds it from the statements and says so on the stock page.</li></ul></div></div>
+  <li class="neu"><b>Where the data comes from:</b> the Nifty 500 list is NSE's official constituent file; prices, ratios, statements, analyst targets, earnings dates, dividends and news come from Yahoo Finance; mutual fund NAVs from AMFI; the IPO calendar, grey market premiums and subscription figures from IPO Guru. Where Yahoo lacks a ratio, the app rebuilds it from the statements and says so on the stock page.</li></ul></div></div>
   <div class="card" style="margin-top:14px"><h3>Glossary</h3><div class="grid g2">${G.map(([k, v]) => `<div><b>${k}</b><div class="muted" style="font-size:13px">${esc(v)}</div></div>`).join("")}</div></div>`;
 }
 
