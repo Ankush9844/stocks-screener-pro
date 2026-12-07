@@ -345,6 +345,35 @@ function planGuide(p) {
     ${tbl("Stop-loss: where to put it", "Decide it before you buy and place the order with the entry.", g.stop)}
     ${tbl("Exit: when to sell", "Whichever comes first. ! means that exit warning is firing now.", g.exit)}</div>`;
 }
+// The decision flow: seven indicators give today's verdict, the reader says whether they want to buy or sell, and the
+// levels for that choice follow, with the reasoning written out.
+const VOTE = { buy: `<span class="pos">▲ Buy</span>`, sell: `<span class="neg">▼ Sell</span>`, neutral: `<span class="muted">– Neutral</span>` };
+const planSide = () => { const v = store("planSide"); return v === "buy" || v === "sell" ? v : null; };
+function planVerdict(p) { const v = p.verdict;
+  return `<div class="vhead"><span class="sig ${v.signal} big">${v.signal}</span><b>Today's verdict from ${v.of} indicators</b>
+      <span class="pos">${v.buy} buy</span><span class="neg">${v.sell} sell</span><span class="muted">${v.neutral} neutral</span><span class="muted">daily candle of ${esc(p.as_of)}</span></div>
+    <p style="margin:8px 0 2px">${esc(v.summary)}</p><p class="note" style="margin:0">${esc(v.change)}</p>`; }
+function planVotes(p) { const v = p.verdict;
+  return `<div class="plan"><table class="ind guide"><thead><tr><th>Indicator</th><th>Now</th><th>Vote</th><th>Why</th></tr></thead><tbody>
+    ${v.votes.map(x => `<tr><td>${esc(x.ind)} <span class="muted">${esc(x.setting)}</span></td><td>${esc(x.now)}</td><td style="white-space:nowrap">${VOTE[x.vote]}</td><td class="muted">${esc(x.why)}</td></tr>`).join("")}
+    </tbody></table><p class="note" style="margin:6px 0 0">${esc(v.rule)}</p></div>`; }
+function planChoice(p, c) { const side = planSide(), t = p.trades, cell = (k, v, cls = "", sub = "") => `<div><span class="muted">${k}</span><b class="${cls}">${v}</b>${sub ? `<span class="muted">${sub}</span>` : ""}</div>`;
+  const agree = (ok, word) => ok ? `<span class="sig BUY">Verdict agrees</span>` : `<span class="sig HOLD">Verdict is ${p.verdict.signal}, not ${word}</span>`;
+  const steps = xs => `<ol class="steps">${xs.map(x => `<li>${esc(x)}</li>`).join("")}</ol>`;
+  let body = `<p class="note" style="margin:8px 0 0">Pick one to see the entry, stop-loss and exit for that decision. Sell means selling shares you already own: delivery shares cannot be sold short.</p>`;
+  if (side === "buy") { const b = t.buy;
+    body = !b.available ? `<p class="neu" style="margin:10px 0 0">${esc(b.summary)}</p>` : `<div style="margin-top:10px">${agree(b.agrees, "BUY")} <b>${esc(b.basis)}</b></div>
+      <div class="dec">${cell("Entry", c + num(b.entry), "", "next open")}${cell("Stop-loss", c + num(b.stop), "neg", pct(b.stop_pct))}${cell("Target (exit)", c + num(b.target), "pos", "+" + pct(b.target_pct))}
+        ${cell("Reward : risk", num(b.rr, 1) + " : 1")}${cell("Shares", num(b.size.qty, 0), "", b.size.capped ? "capped at " + pct(p.max_weight, 0) + " of capital" : money(b.size.value, c))}
+        ${cell("Loss if stopped", money(b.size.risk, c), "neg", num(p.risk, 1) + "% of capital rule")}${cell("Exit by", b.hold + " days", "", "if neither is hit")}</div>
+      <p style="margin:10px 0 4px"><b>Summary.</b> ${esc(b.summary)}</p>${steps(b.steps)}${b.better ? `<p class="note" style="margin:6px 0 0">${esc(b.better)}</p>` : ""}`; }
+  if (side === "sell") { const x = t.sell, now = x.action === "now";
+    body = `<div style="margin-top:10px">${now ? (x.agrees ? `<span class="sig SELL">Verdict agrees: sell</span>` : `<span class="sig SELL">Exit rule fired</span>`) : `<span class="sig HOLD">Verdict is ${p.verdict.signal}: no need to sell today</span>`}</div>
+      <div class="dec">${now ? cell("Sell at", c + num(x.exit), "neg", "next open") : cell("Take profit near", x.exit ? c + num(x.exit) : "none", "pos", x.exit ? spct(x.exit / p.price - 1) + " · resistance" : "no resistance above")}
+        ${x.stop ? cell(now ? "Latest exit" : "Sell below (trailing stop)", c + num(x.stop), "", spct(x.stop / p.price - 1)) : ""}${x.floor ? cell("Trend ends below", c + num(x.floor), "neg", "200-day average") : ""}</div>
+      <p style="margin:10px 0 4px"><b>Summary.</b> ${esc(x.summary)}</p>${steps(x.steps)}`; }
+  return `<div class="choice"><b>What do you want to do?</b><button data-side="buy" class="${side === "buy" ? "primary" : ""}">I want to buy</button><button data-side="sell" class="${side === "sell" ? "primary" : ""}">I want to sell (I own it)</button></div>${body}`; }
+const planWire = (root, redraw) => root.querySelectorAll("[data-side]").forEach(b => b.onclick = () => { store("planSide", planSide() === b.dataset.side ? "" : b.dataset.side); redraw(); });
 async function planCard(el, sym) {
   if (!el) return;
   const c = cur(sym), enc = encodeURIComponent(sym);
@@ -355,7 +384,14 @@ async function planCard(el, sym) {
   if (!p.available) return el.innerHTML = `<h3>Trade plan</h3><p class="neu">${esc(p.reason)}</p>`;
   const stat = { active: `<span class="sig BUY">ACTIVE</span>`, waiting: `<span class="sig HOLD">WAITING</span>`, off: `<span class="sig WAIT">OFF</span>` };
   const lvl = xs => xs.map(x => `${c}${num(x.price)} <span class="muted">${spct(x.price / p.price - 1)}${x.touches > 1 ? ` · ${x.touches} touches` : ""}</span>`).join(" &nbsp; ") || `<span class="muted">none in the past year</span>`;
-  el.innerHTML = `<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap"><h3 style="margin:0">Trade plan <span class="muted">swing trade, days to weeks · daily candle of ${esc(p.as_of)}</span></h3><span class="sig ${PLAN_SIG[p.stance.level]}">${esc(p.stance.label)}</span></div>
+  el.innerHTML = `<h3 style="margin:0 0 10px">Trade plan <span class="muted">swing trade, days to weeks</span></h3>
+    ${planVerdict(p)}<div style="margin-top:10px">${planVotes(p)}</div>
+    <div style="margin-top:14px;padding-top:12px;border-top:1px solid var(--line)">${planChoice(p, c)}</div>
+    <div class="filters" style="margin:12px 0 0"><label>Your trading capital ${c}<input id="plc" type="number" min="0" step="1000" value="${p.capital}" style="width:130px"></label>
+      <label>Risk per trade %<input id="plr" type="number" min="0.1" max="5" step="0.1" value="${p.risk}" style="width:90px"></label><button id="plgo">Resize</button>
+      <a id="plch" class="note" style="color:var(--blue);cursor:pointer;margin-left:auto">Show these levels on the chart →</a></div>
+    <details class="more" style="margin-top:14px"><summary>Tested setups, the full entry / stop-loss / exit checklist, and remarks</summary>
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-top:12px"><b>Swing lab setups</b><span class="sig ${PLAN_SIG[p.stance.level]}">${esc(p.stance.label)}</span></div>
     <p style="margin:8px 0 4px">${esc(p.stance.text)}</p>
     <p style="margin:0 0 12px">${planSignals(p)}${planSignals(p) ? " &nbsp; " : ""}${esc(p.call)}</p>
     <div style="overflow-x:auto"><table><thead><tr><th>Setup</th><th>Status</th><th>Entry</th><th>Stop-loss</th><th>Target</th><th>Reward : risk</th><th>Shares</th><th>Position</th><th>Risk</th><th>Exit by</th></tr></thead><tbody>
@@ -366,9 +402,7 @@ async function planCard(el, sym) {
         <td>${num(s.rr, 1)} : 1</td><td><b>${num(s.size.qty, 0)}</b>${s.size.capped ? ` <span class="muted" title="Limited by the ${pct(p.max_weight, 0)}-of-capital cap, so the risk is below your ${num(p.risk, 1)}%">capped</span>` : ""}</td>
         <td>${money(s.size.value, c)}</td><td>${money(s.size.risk, c)}</td><td class="muted">${s.hold} days</td></tr>
         <tr><td colspan="10" class="wrap"><b>${s.status === "active" ? "Signal" : "Trigger"}:</b> ${esc(s.trigger)}${s.note ? " " + esc(s.note) : ""}</td></tr>`).join("")}</tbody></table></div>
-    <div class="filters" style="margin:12px 0 0"><label>Your trading capital ${c}<input id="plc" type="number" min="0" step="1000" value="${p.capital}" style="width:130px"></label>
-      <label>Risk per trade %<input id="plr" type="number" min="0.1" max="5" step="0.1" value="${p.risk}" style="width:90px"></label><button id="plgo">Resize</button>
-      <a id="plch" class="note" style="color:var(--blue);cursor:pointer;margin-left:auto">Show these levels on the chart →</a></div>
+
     <h3 style="margin:16px 0 0">Which indicators and numbers to use</h3>${planGuide(p)}
     <div class="grid g2" style="margin-top:14px">
       <div><h3>Indicator readings</h3><table class="ind"><tbody>${p.indicators.map(x => `<tr><td>${esc(x.name)}</td><td class="${x.tone}">${esc(x.value)}</td><td class="muted">${esc(x.note)}</td></tr>`).join("")}</tbody></table></div>
@@ -376,7 +410,9 @@ async function planCard(el, sym) {
         <h3 style="margin-top:14px">Support and resistance</h3><div class="kv" style="grid-template-columns:auto 1fr"><span>Resistance</span><span>${lvl(p.levels.resistance)}</span><span>Support</span><span>${lvl(p.levels.support)}</span></div>
         <h3 style="margin-top:14px">If you already own it</h3><p style="margin:0" class="${p.holder.level === "exit" ? "neg" : ""}">${esc(p.holder.text)}</p></div>
     </div>
-    <p class="note" style="margin:12px 0 0">The setups and their exits are the ones in <a href="#/swing" style="color:var(--blue)">Swing lab</a>: run its Time Machine to see whether each one made money in the past before acting on it. “Waiting” levels are estimates at the trigger and move every day; the highlighted row is the setup closest to the price. Levels come from daily candles (ATR = average true range, the stock's typical daily move). ${esc(p.costs)} A plan built from rules, not advice.</p>`;
+    <p class="note" style="margin:12px 0 0">The setups and their exits are the ones in <a href="#/swing" style="color:var(--blue)">Swing lab</a>: run its Time Machine to see whether each one made money in the past before acting on it. “Waiting” levels are estimates at the trigger and move every day; the highlighted row is the setup closest to the price. Levels come from daily candles (ATR = average true range, the stock's typical daily move). ${esc(p.costs)}</p></details>
+    <p class="note" style="margin:12px 0 0">The verdict and the levels come from fixed rules applied to past prices. They describe the chart; they do not predict it, and they are not advice.</p>`;
+  planWire(el, () => planCard(el, sym));
   $("#plgo", el).onclick = () => { const cap = Math.max(0, +$("#plc", el).value || 0), rk = Math.min(5, Math.max(0, +$("#plr", el).value || 0));
     localStorage.setItem("swingCapital", cap); localStorage.setItem("swingRisk", rk); if (STATE.swing) Object.assign(STATE.swing, { capital: cap, risk: rk }); planCard(el, sym); };
   $("#plch", el).onclick = () => { store("chartPlan", true); location.hash = "#/chart/" + enc; };
@@ -686,7 +722,7 @@ async function chartView(sym) {
       <select id="cvty" title="Chart type"><option value="candles">Candles</option><option value="heikin">Heikin Ashi</option><option value="bars">Bars</option><option value="line">Line</option><option value="area">Area</option></select>
       <select id="cvadd"><option value="">+ Indicator</option>${Object.entries(IND).map(([k, v]) => `<option value="${k}">${v.full}</option>`).join("")}</select>
       <button id="cvlvl" title="Then click the chart at the price where you want a horizontal line">+ Price level</button>
-      <button id="cvplan" title="Draw the trade plan on the chart: entry, stop-loss and target of the nearest setup, the trailing stop, and support / resistance (from daily candles)">Trade plan</button>
+      <button id="cvplan" title="Show today&#39;s Buy / Sell / Hold verdict, and draw the levels for the decision you pick (from daily candles)">Verdict and plan</button>
       <button id="cvlog" title="Logarithmic price scale: equal percentage moves look equal">Log</button>
       <button id="cvfit" title="Show all the candles">Fit</button><button id="cvfs">Full screen</button>
       <a id="cvopen" class="note" style="margin-left:auto;color:var(--blue)"></a></div>
@@ -701,23 +737,19 @@ async function chartView(sym) {
   cs.onchange = cs.onkeydown = e => { if (e.type === "keydown" && e.key !== "Enter") return; const v = cs.value.trim(); if (v && v.toUpperCase() !== sym.replace(".NS", "")) location.hash = "#/chart/" + encodeURIComponent(v.toUpperCase()); };
   let D = null, main = null, plots = [], adding = false, PL = null;
   const planOn = () => store("chartPlan") !== false, planCache = S.plans || (S.plans = {});
-  const planPick = () => PL && PL.available ? PL.scenarios.find(s => s.key === PL.primary) : null;
   const planBox = () => { const el = $("#cvpl"); if (!el) return; el.classList.toggle("hidden", !planOn());
     $("#cvguide").innerHTML = "";
     if (!planOn()) return;
-    if (!PL) return el.innerHTML = `<span class="muted">Working out the trade plan…</span>`;
+    if (!PL) return el.innerHTML = `<span class="muted">Working out today's verdict…</span>`;
     if (PL.error || !PL.available) return el.innerHTML = `<span class="neu">Trade plan: ${esc(PL.error || PL.reason)}</span>`;
-    const s = planPick(), c = cur(sym);
-    const open = store("chartGuide") !== false;
-    el.innerHTML = `<div>${planSignals(PL)}${planSignals(PL) ? " &nbsp; " : ""}<b>${esc(PL.call)}</b></div>
-      <div style="margin-top:4px"><span class="sig ${PLAN_SIG[PL.stance.level]}">${esc(PL.stance.label)}</span> <span>${esc(PL.stance.text)}</span></div>
-      <div class="cvvals" style="margin-top:4px">${s ? `<span><b>${esc(s.name)}</b> <span class="muted">${s.status === "active" ? "active" : "waiting for its trigger"}</span></span><span style="color:var(--blue)">Entry ${c}${num(s.entry)}</span><span class="neg">Stop-loss ${c}${num(s.stop)} (${pct(s.stop_pct)})</span><span class="pos">Target ${c}${num(s.target)} (+${pct(s.target_pct)})</span><span>${num(s.size.qty, 0)} shares, ${money(s.size.risk, c)} at risk</span>` : ""}
-        <span style="color:var(--amber)">Trailing stop for holders ${c}${num(PL.holder.trail)}</span><a href="#/stock/${encodeURIComponent(sym)}" style="color:var(--blue)">Remarks and all setups →</a></div>
-      <div style="margin-top:8px;display:flex;gap:8px;flex-wrap:wrap;align-items:center"><button id="cvuse" class="primary" title="Replaces the indicators on the chart with the ones the checklist uses: SMA 20 / 50 / 200, Supertrend 10, 3, volume, RSI 14, MACD 12, 26, 9 and ADX 14">Put these indicators on the chart</button>
-        <button id="cvgd">${open ? "Hide" : "Show"} the entry / stop-loss / exit checklist below the chart</button>
-        <span class="note">From daily candles of ${esc(PL.as_of)}; drawn on every timeframe. Dotted grey lines are support and resistance.</span></div>
-`;
-    $("#cvguide").innerHTML = open ? `<div class="card" style="margin-top:12px"><h3 style="margin:0">Which indicators and numbers to use for ${esc(sym.replace(".NS", ""))}</h3>${planGuide(PL)}</div>` : "";
+    const open = store("chartGuide") !== false, side = planSide();
+    el.innerHTML = `${planVerdict(PL)}<div style="margin-top:10px;padding-top:10px;border-top:1px solid var(--line)">${planChoice(PL, cur(sym))}</div>
+      <div style="margin-top:10px;display:flex;gap:8px;flex-wrap:wrap;align-items:center"><button id="cvuse" title="Replaces the indicators on the chart with the ones the verdict uses: SMA 20 / 50 / 200, Supertrend 10, 3, volume, RSI 14, MACD 12, 26, 9 and ADX 14">Put the ${PL.verdict.of} indicators on the chart</button>
+        <button id="cvgd">${open ? "Hide" : "Show"} how each indicator voted, below the chart</button>
+        <span class="note">${side ? "The lines on the chart are the levels for your choice. " : "Choose buy or sell to draw its levels on the chart. "}Dotted grey lines are support and resistance. <a href="#/stock/${encodeURIComponent(sym)}" style="color:var(--blue)">Full analysis →</a></span></div>`;
+    $("#cvguide").innerHTML = open ? `<div class="card" style="margin-top:12px"><h3 style="margin:0 0 8px">How each indicator voted on ${esc(sym.replace(".NS", ""))}</h3>${planVotes(PL)}
+      <details class="more" style="margin-top:12px"><summary>The full entry / stop-loss / exit checklist</summary>${planGuide(PL)}</details></div>` : "";
+    planWire(el, () => { planBox(); build(); });
     $("#cvgd").onclick = () => { store("chartGuide", !open); planBox(); };
     $("#cvuse").onclick = () => { S.ind = PL.guide.chart.filter(x => IND[x.k]).map((x, i) => ({ k: x.k, p: { ...x.p }, ...(x.k === "vol" || x.k === "supertrend" ? {} : { c: PALETTE[i % PALETTE.length] }) })); chips(); build(); }; };
   const planLoad = async () => { if (!planOn()) return; const want = sym, key = sym + "|" + planQuery();
@@ -765,13 +797,16 @@ async function chartView(sym) {
     // Log scale for the price pane only (oscillators go below zero). Set after the other panes exist: a pane made later would inherit it.
     if (S.log) main.priceScale().applyOptions({ mode: L.PriceScaleMode.Logarithmic });
     levels().forEach(v => main.createPriceLine({ price: v, color: css("--amber"), lineWidth: 1, lineStyle: L.LineStyle.Dashed, axisLabelVisible: true }));
-    if (planOn() && PL && PL.available) { const s = planPick(), pl = (price, color, title, style, label = true) => main.createPriceLine({ price, color, title, lineWidth: 1, lineStyle: style, axisLabelVisible: label });
+    if (planOn() && PL && PL.available) { const side = planSide(), drawn = [], pl = (price, color, title, style, label = true) => { if (label) drawn.push(price); main.createPriceLine({ price, color, title, lineWidth: 1, lineStyle: style, axisLabelVisible: label }); };
       PL.levels.resistance.forEach(x => pl(x.price, css("--muted"), "Resistance", L.LineStyle.Dotted, false));
       PL.levels.support.forEach(x => pl(x.price, css("--muted"), "Support", L.LineStyle.Dotted, false));
-      pl(PL.holder.trail, css("--amber"), "Trailing stop", L.LineStyle.SparseDotted);
-      if (s) { pl(s.entry, css("--blue"), "Entry", L.LineStyle.Solid); pl(s.stop, css("--red"), "Stop-loss", L.LineStyle.Solid); pl(s.target, css("--green"), "Target", L.LineStyle.Solid);
-        // price lines do not stretch the scale on their own: keep stop and target in view
-        main.applyOptions({ autoscaleInfoProvider: orig => { const r = orig(); if (r && r.priceRange) { r.priceRange.minValue = Math.min(r.priceRange.minValue, s.stop); r.priceRange.maxValue = Math.max(r.priceRange.maxValue, s.target); } return r; } }); } }
+      const b = PL.trades.buy, x = PL.trades.sell;      // only the levels for the decision the reader picked
+      if (side === "buy" && b.available) { pl(b.entry, css("--blue"), "Entry", L.LineStyle.Solid); pl(b.stop, css("--red"), "Stop-loss", L.LineStyle.Solid); pl(b.target, css("--green"), "Target", L.LineStyle.Solid); }
+      if (side === "sell") { if (x.action === "now") pl(x.exit, css("--red"), "Sell now", L.LineStyle.Solid); else if (x.exit) pl(x.exit, css("--green"), "Take profit", L.LineStyle.Solid);
+        if (x.stop) pl(x.stop, css("--amber"), "Sell below (trailing stop)", L.LineStyle.Solid);
+        if (x.floor) pl(x.floor, css("--red"), "Trend ends below", L.LineStyle.Dashed); }
+      // price lines do not stretch the scale on their own: keep the drawn levels in view
+      if (drawn.length) main.applyOptions({ autoscaleInfoProvider: orig => { const r = orig(); if (r && r.priceRange) { r.priceRange.minValue = Math.min(r.priceRange.minValue, ...drawn); r.priceRange.maxValue = Math.max(r.priceRange.maxValue, ...drawn); } return r; } }); }
     const n = D.t.length; chart.timeScale().setVisibleLogicalRange(keep || { from: Math.max(0, n - 190), to: n + 6 });
     chart.subscribeCrosshairMove(e => legend(e.logical == null ? null : Math.round(e.logical)));
     chart.subscribeClick(e => { if (!adding || !e.point || (e.paneIndex ?? 0) !== 0) return; const v = main.coordinateToPrice(e.point.y); if (v == null) return;

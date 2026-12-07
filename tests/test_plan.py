@@ -110,3 +110,35 @@ def test_plan_endpoint_sizes_per_request():
             assert y["size"]["qty"] <= x["size"]["qty"]
     assert c.get("/api/plan/TCS?risk=9").status_code == 422
     assert c.get("/api/plan/%5ENSEI").json()["available"]          # an index has no fundamentals; the plan still works
+
+
+def test_verdict_counts_votes_and_follows_the_trend():
+    up, down = plan.build(frame(wavy(400, drift=0.002))), plan.build(frame(wavy(400, drift=-0.003)))
+    for p in (up, down):
+        v = p["verdict"]
+        assert v["of"] == len(v["votes"]) == 7 and v["buy"] + v["sell"] + v["neutral"] == 7
+        assert v["signal"] in ("BUY", "SELL", "HOLD") and v["summary"].startswith(v["signal"]) and v["change"]
+        assert all(x["vote"] in ("buy", "sell", "neutral") and x["why"] for x in v["votes"])
+        if v["signal"] == "BUY":
+            assert v["buy"] - v["sell"] >= plan.VERDICT_NET
+        if v["signal"] == "SELL":
+            assert v["sell"] - v["buy"] >= plan.VERDICT_NET
+    assert down["verdict"]["signal"] != "BUY" and down["verdict"]["sell"] > down["verdict"]["buy"]
+    assert up["verdict"]["signal"] != "SELL"
+
+
+def test_buy_and_sell_plans_carry_levels_and_reasons():
+    up, down = plan.build(frame(wavy(400, drift=0.002))), plan.build(frame(wavy(400, drift=-0.003)))
+    b = up["trades"]["buy"]
+    assert b["available"] and b["stop"] < b["entry"] == up["price"] < b["target"]
+    assert abs((b["entry"] - b["stop"]) - swing.STOP_ATR * up["atr"]) < 1e-6
+    assert abs((b["target"] - b["entry"]) - b["rr"] * (b["entry"] - b["stop"])) < 1e-6
+    assert b["summary"] and len(b["steps"]) >= 4 and b["agrees"] == (up["verdict"]["signal"] == "BUY")
+    assert plan.sized(up, 500000, 1)["trades"]["buy"]["size"]["qty"] > 0
+    # a downtrend still gives levels to someone who insists on buying, and tells a holder to sell now
+    assert down["trades"]["buy"]["available"] and down["trades"]["buy"]["agrees"] is False
+    s = down["trades"]["sell"]
+    assert s["action"] == "now" and s["exit"] == down["price"] and s["summary"] and s["steps"]
+    if up["holder"]["level"] == "hold" and up["verdict"]["signal"] != "SELL":
+        s = up["trades"]["sell"]
+        assert s["action"] == "hold" and s["stop"] == up["holder"]["trail"] < up["price"]

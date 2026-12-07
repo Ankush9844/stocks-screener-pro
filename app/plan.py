@@ -21,6 +21,8 @@ STRETCHED_ATR = 2.0     # more than 2 ATR above the 20-day average: chasing
 TRAIL_DAYS, TRAIL_ATR = 22, 3.0     # trailing stop for holders: highest high of 22 days minus 3 x ATR ("chandelier exit")
 PIVOT, LOOKBACK, MAX_LEVELS = 5, 250, 3   # swing highs/lows: 5 candles either side, past year, nearest 3 each way
 EARNINGS_DAYS = 21      # warn when results fall inside the next three weeks
+VERDICT_NET = 3         # of 7 voting indicators: Buy when buys outnumber sells by 3 or more, Sell when the reverse
+MARKET_RR, MARKET_HOLD = 2.0, 20    # a buy with no setup behind it: target 2x the risk, 20 trading days
 
 
 def _n(x: float) -> str:
@@ -257,6 +259,102 @@ def build(df: pd.DataFrame, market: dict | None = None, signals: dict | None = N
     guide = {"entry": entry, "stop": stops, "exit": exits, "met": met, "of": of,
              "chart": [{"k": "vol", "p": {}}, {"k": "sma", "p": {"n": 20}}, {"k": "sma", "p": {"n": 50}}, {"k": "sma", "p": {"n": 200}}, {"k": "supertrend", "p": {"n": 10, "k": 3}},
                        {"k": "rsi", "p": {"n": 14}}, {"k": "macd", "p": {"f": 12, "s": 26, "g": 9}}, {"k": "adx", "p": {"n": 14}}]}
+    # ---- verdict: seven indicators each vote buy / sell / neutral on the latest daily candle
+    def vt(ind, setting, now, v, yes, no, flat=""):
+        return {"ind": ind, "setting": setting, "now": now, "vote": "buy" if v > 0 else "sell" if v < 0 else "neutral", "why": yes if v > 0 else no if v < 0 else flat}
+    votes = [
+        vt("SMA", "200", f"price {_n(price)} vs {_n(s200)}", 1 if up else -1, "Price is above its 200-day average: the long-term trend is up.",
+           "Price is below its 200-day average: the long-term trend is down."),
+        vt("SMA", "50 vs 200", f"{_n(s50)} vs {_n(s200)}", 1 if s50 > s200 else -1, "The 50-day average is above the 200-day: the uptrend is established.",
+           "The 50-day average is below the 200-day: no established uptrend."),
+        vt("SMA", "20", f"price {_n(price)} vs {_n(s20)}", 1 if price > s20 else -1, "Price is above its 20-day average: the last few weeks point up.",
+           "Price is below its 20-day average: the last few weeks point down."),
+        vt("RSI", "14", f"{r:.0f}", 1 if 50 <= r <= 70 else -1 if 30 <= r < 50 else 0, "Between 50 and 70: buyers have the momentum and it is not overheated.",
+           "Between 30 and 50: sellers have the momentum.", "Above 70: overheated, too late to buy and too early to sell." if r > 70 else "Below 30: sold off hard, a bounce is as likely as a further fall."),
+        vt("MACD", "12, 26, 9", f"histogram {m:+.2f}", 1 if m > 0 else -1, "MACD is above its signal line: momentum is rising.", "MACD is below its signal line: momentum is falling."),
+        vt("ADX", "14", f"{ax:.0f} (+DI {pdi:.0f}, -DI {mdi:.0f})", 0 if ax < 20 else 1 if pdi > mdi else -1, "Above 20 with +DI on top: a real trend, pointing up.",
+           "Above 20 with -DI on top: a real trend, pointing down.", "Below 20: the stock is moving sideways, so this indicator does not take a side."),
+        vt("Supertrend", "10, 3", f"{'up' if st_dir > 0 else 'down'}, line {_n(st_line)}" if st_line else "n/a", st_dir if st_line else 0,
+           "The line is below the price (green): trend up.", "The line is above the price (red): trend down.", "Not enough data."),
+    ]
+    nb, ns = sum(x["vote"] == "buy" for x in votes), sum(x["vote"] == "sell" for x in votes)
+    names = lambda kind: ", ".join(f"{x['ind']} {x['setting']}" for x in votes if x["vote"] == kind)
+    tally = f"{nb} of {len(votes)} indicators point up, {ns} down, {len(votes) - nb - ns} neutral"
+    if nb - ns >= VERDICT_NET and up and stretch <= STRETCHED_ATR:
+        v_sig, v_text = "BUY", (f"BUY: {tally}. The trend and the momentum agree, and the price is not stretched ({stretch:+.1f} ATR from its 20-day average)."
+                                + (f" Against it: {names('sell')}." if ns else ""))
+        change = f"It drops to HOLD if the lead shrinks below {VERDICT_NET} indicators or the price closes below its 200-day average ({_n(s200)})."
+    elif nb - ns >= VERDICT_NET and up:
+        v_sig, v_text = "HOLD", (f"HOLD: {tally}, so the direction is up, but the price is already {stretch:.1f} ATR above its 20-day average ({_n(s20)}). "
+                                 "Buying this far above the average usually means buying just before a dip.")
+        change = f"It becomes BUY when the price comes back within {STRETCHED_ATR:g} ATR of the 20-day average, at or below about {_n(s20 + STRETCHED_ATR * atr_now)}."
+    elif nb - ns >= VERDICT_NET:
+        v_sig, v_text = "HOLD", f"HOLD: {tally}, but the price is still below its 200-day average ({_n(s200)}). A bounce inside a downtrend is not a buy."
+        change = f"It becomes BUY on a close above the 200-day average ({_n(s200)}) with the lead intact."
+    elif ns - nb >= VERDICT_NET:
+        v_sig, v_text = "SELL", f"SELL: {tally}. Pointing down: {names('sell')}." + (f" Still pointing up: {names('buy')}." if nb else "")
+        change = f"It returns to HOLD when fewer than {VERDICT_NET} more indicators point down than up."
+    else:
+        v_sig, v_text = "HOLD", (f"HOLD: {tally}. Neither side leads by the {VERDICT_NET} indicators a Buy or a Sell needs, so there is no edge in acting today."
+                                 + (f" Pointing up: {names('buy')}." if nb else "") + (f" Pointing down: {names('sell')}." if ns else ""))
+        change = (f"It becomes BUY when {VERDICT_NET - (nb - ns)} more of the indicators turn up" + ("" if up else f" and the price closes above its 200-day average ({_n(s200)})")
+                  + f", and SELL when {VERDICT_NET - (ns - nb)} more turn down.")
+    verdict = {"signal": v_sig, "buy": nb, "sell": ns, "neutral": len(votes) - nb - ns, "of": len(votes), "votes": votes, "summary": v_text, "change": change,
+               "rule": f"Each of the {len(votes)} indicators votes buy, sell or neutral on the latest daily candle. BUY needs {VERDICT_NET} more buys than sells, the price above its "
+                       f"200-day average and no more than {STRETCHED_ATR:g} ATR above its 20-day average. SELL needs {VERDICT_NET} more sells than buys. Anything else is HOLD."}
+
+    # ---- the two things a reader can decide to do, each with its levels and the reasoning
+    live0 = live[0] if live else None
+    rr_b, hold_b = (live0["rr"], live0["hold"]) if live0 else (MARKET_RR, MARKET_HOLD)
+    bp = swing.plan(price, atr_now, rr_b)
+    if not bp:
+        buy = {"available": False, "summary": "The stock's daily range is too large to place a sensible stop-loss, so there is no buy plan."}
+    else:
+        if live0 and v_sig == "BUY":
+            b_text = f"The indicators say BUY and the {live0['name'].lower()} setup completed on the latest candle, so the verdict and a tested setup agree. Buy at the next open."
+        elif live0:
+            b_text = (f"The {live0['name'].lower()} setup completed on the latest candle, but the indicators as a group say {v_sig}. "
+                      "Treat it as a short trade with a fixed exit, and consider a smaller size.")
+        elif v_sig == "BUY":
+            b_text = ("The indicators say BUY. No Swing lab setup has triggered, so this is a plain trend entry at the current price with the standard stop and target. "
+                      "It has the trend behind it but not a tested trigger.")
+        elif v_sig == "HOLD":
+            b_text = "The indicators say HOLD, so buying today is ahead of the evidence. These are the levels if you buy anyway; waiting for the verdict to turn BUY is the stronger choice."
+        else:
+            b_text = ("The indicators say SELL: buying here is buying against the trend, and the stop-loss is likely to be hit. "
+                      "These are the levels if you still want to; the stronger choice is not to buy.")
+        steps = [f"Buy at the next open, near {_n(bp['entry'])}. Skip it if the stock opens above the target or below the stop-loss.",
+                 f"Place the stop-loss at {_n(bp['stop'])} ({_p(bp['stop'] / price - 1)}) when you buy. It is {swing.STOP_ATR:g}x ATR ({_n(atr_now)}, the typical daily move) below the entry, so normal swings do not hit it.",
+                 f"Sell at the target {_n(bp['target'])} ({_p(bp['target'] / price - 1)}): {rr_b:g} times what you risk.",
+                 f"If it reaches neither after {hold_b} trading days, sell at the close. If the stock opens away from {_n(bp['entry'])}, move stop and target by the same amount."]
+        if sup and bp["stop"] > sup["price"]:
+            steps.append(f"Support is at {_n(sup['price'])}, below the stop: the price may dip to it and stop you out first. A stop just under that support with fewer shares is the alternative.")
+        r0 = next((x["price"] for x in lv["resistance"] if bp["entry"] * 1.005 < x["price"] < bp["target"]), None)
+        if r0:
+            steps.append(f"Resistance near {_n(r0)} sits before the target: expect a pause there.")
+        better = None if live0 or not primary else f"A tested entry to wait for instead ({primary['name'].lower()}): {primary['trigger']}"
+        buy = {"available": True, "basis": live0["name"] if live0 else "Trend entry at the current price", "agrees": v_sig == "BUY", "entry": bp["entry"], "stop": bp["stop"],
+               "target": bp["target"], "stop_pct": bp["stop"] / price - 1, "target_pct": bp["target"] / price - 1, "rr": rr_b, "hold": hold_b,
+               "summary": b_text, "steps": steps, "better": better}
+    res0 = lv["resistance"][0]["price"] if lv["resistance"] else None
+    if v_sig == "SELL" or holder["level"] == "exit":
+        s_text = ((f"The indicators say SELL ({ns} of {len(votes)} point down). " if v_sig == "SELL" else f"The indicators say {v_sig}, but an exit rule has fired. ")
+                  + holder["text"] if holder["level"] == "exit" else f"The indicators say SELL ({ns} of {len(votes)} point down), although the price is still above the trailing stop. "
+                    "For a swing trade, selling now is the cautious choice; the trailing stop is the latest exit.")
+        sell = {"action": "now", "agrees": v_sig == "SELL", "exit": price, "stop": trail if price >= trail else None, "floor": s200 if up else None, "summary": s_text,
+                "steps": [f"Sell at the next open, near {_n(price)}.",
+                          "Do not wait for the price to come back to what you paid: the market does not know your cost.",
+                          "A long-term holding bought for the business is a different decision: read the long-term signal on the stock page before selling that."]}
+    else:
+        s_text = (f"The indicators say {v_sig}, so nothing forces a sale today. If you own it, the plan is to hold and let these levels decide; "
+                  "if you want out anyway, sell into strength near resistance instead of at any price.")
+        sell = {"action": "hold", "agrees": False, "exit": res0, "stop": trail, "floor": s200, "summary": s_text,
+                "steps": [(f"Take profit near {_n(res0)} ({_p(res0 / price - 1)}), the nearest resistance, where sellers have turned the price before." if res0 else
+                           "There is no resistance above the price from the past year, so there is no natural profit target: let the trailing stop take you out."),
+                          f"Sell on a close below the trailing stop at {_n(trail)} ({_p(trail / price - 1)}): {how}. Raise it as the stock rises, never lower it.",
+                          f"Sell whatever else says on a close below the 200-day average ({_n(s200)}): that ends the uptrend.",
+                          "Earlier warnings that say tighten up, not sell: Supertrend turning red, or MACD crossing below its signal line."]}
+
     sigs = {k: v.get("signal") for k, v in (signals or {}).items() if isinstance(v, dict)}
     buys = [k for k in ("long", "medium", "short") if sigs.get(k) == "BUY"]
     if buys:
@@ -307,12 +405,15 @@ def build(df: pd.DataFrame, market: dict | None = None, signals: dict | None = N
 
     return {"available": True, "as_of": df.index[-1].strftime("%Y-%m-%d"), "price": price, "atr": atr_now, "trend": trend,
             "sma20": s20, "sma50": s50, "sma200": s200, "stance": stance, "scenarios": sc, "primary": primary["key"] if primary else None,
-            "holder": holder, "indicators": ind, "guide": guide, "signals": sigs, "call": call, "remarks": rem, "levels": lv, "stop_atr": swing.STOP_ATR, "costs": swing.costs()["text"]}
+            "holder": holder, "indicators": ind, "guide": guide, "signals": sigs, "call": call, "remarks": rem, "levels": lv, "verdict": verdict, "trades": {"buy": buy, "sell": sell}, "stop_atr": swing.STOP_ATR, "costs": swing.costs()["text"]}
 
 
 def sized(plan: dict, capital: float, risk: float) -> dict:
     """Copy of the plan with a position size on every scenario that has levels."""
     if not plan.get("available"):
         return plan
-    return {**plan, "capital": capital, "risk": risk, "max_weight": swing.MAX_WEIGHT,
+    buy = plan["trades"]["buy"]
+    if buy.get("available"):
+        buy = {**buy, "size": swing.position_size(capital, risk, buy["entry"], buy["stop"])}
+    return {**plan, "capital": capital, "risk": risk, "max_weight": swing.MAX_WEIGHT, "trades": {**plan["trades"], "buy": buy},
             "scenarios": [{**s, "size": swing.position_size(capital, risk, s["entry"], s["stop"])} if "entry" in s else s for s in plan["scenarios"]]}
