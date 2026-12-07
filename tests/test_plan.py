@@ -84,6 +84,21 @@ def test_results_date_and_weak_market_are_flagged():
     assert "Results are due" not in " ".join(t for _, t in far["remarks"])
 
 
+def test_guide_names_indicator_setting_and_number():
+    df = frame(wavy(400, drift=0.002))
+    p = plan.build(df, signals={"medium": {"signal": "BUY"}, "long": {"signal": "HOLD"}})
+    g = p["guide"]
+    assert all(x["state"] in ("ok", "no", "warn", "info") and x["ind"] and x["rule"] for k in ("entry", "stop", "exit") for x in g[k])
+    assert g["of"] == len(g["entry"]) - 1 and 0 <= g["met"] <= g["of"]            # volume is advice, not a pass/fail condition
+    primary = by_key(p)[p["primary"]]
+    assert f"{primary['stop']:,.2f}" in g["stop"][0]["rule"] and g["exit"][0]["now"] == f"{primary['target']:,.2f}"   # same numbers as the plan
+    assert {x["k"] for x in g["chart"]} >= {"sma", "supertrend", "rsi", "macd", "adx"}
+    assert p["signals"] == {"medium": "BUY", "long": "HOLD"} and p["call"].startswith("Buy signal on the medium-term view")
+    down = plan.build(frame(wavy(400, drift=-0.003)))
+    assert down["guide"]["entry"][0]["state"] == "no" and down["call"].startswith("No Buy signal")
+    assert any(x["state"] == "warn" for x in down["guide"]["exit"])
+
+
 def test_plan_endpoint_sizes_per_request():
     a = c.get("/api/plan/TCS?capital=500000&risk=1").json()
     assert a["available"] and a["symbol"] == "TCS.NS" and a["mode"] == "demo" and a["stance"]["label"]

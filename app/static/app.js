@@ -334,6 +334,17 @@ function trendBacktest(a) {
 // setups applied to this stock, sized with the same capital and risk-per-trade the Swing lab uses.
 const PLAN_SIG = { go: "BUY", watch: "HOLD", wait: "HOLD", avoid: "SELL" };
 const planQuery = () => `capital=${+localStorage.getItem("swingCapital") || 500000}&risk=${+localStorage.getItem("swingRisk") || 1}`;
+const GMARK = { ok: `<span class="pos" title="Condition met">✓</span>`, no: `<span class="neg" title="Condition not met">✗</span>`, warn: `<span style="color:var(--amber)" title="Warning">!</span>`, info: `<span class="muted">·</span>` };
+const planSignals = p => ["long", "medium", "short"].filter(k => p.signals[k]).map(k => `<span class="muted">${k}</span> ${sigBadge(p.signals[k])}`).join(" &nbsp; ");
+// The decision guide: for entry, stop-loss and exit, which indicator to look at, with which setting, its number now and the number that decides.
+function planGuide(p) {
+  const g = p.guide, tbl = (title, sub, rows) => `<div><h3 style="margin:0 0 2px">${title}</h3><p class="note" style="margin:0 0 6px">${sub}</p>
+    <table class="ind guide"><thead><tr><th></th><th>Indicator</th><th>Now</th><th>The number that decides</th></tr></thead><tbody>${rows.map(x => `<tr><td>${GMARK[x.state]}</td><td>${esc(x.ind)} <span class="muted">${esc(x.setting)}</span></td><td>${esc(x.now)}</td><td class="muted">${esc(x.rule)}</td></tr>`).join("")}</tbody></table></div>`;
+  return `<div class="grid plan" style="grid-template-columns:repeat(auto-fit,minmax(340px,1fr));margin-top:12px">
+    ${tbl(`Entry: ${g.met} of ${g.of} conditions met`, "Buy only when a setup triggers; these say how much is lined up behind it.", g.entry)}
+    ${tbl("Stop-loss: where to put it", "Decide it before you buy and place the order with the entry.", g.stop)}
+    ${tbl("Exit: when to sell", "Whichever comes first. ! means that exit warning is firing now.", g.exit)}</div>`;
+}
 async function planCard(el, sym) {
   if (!el) return;
   const c = cur(sym), enc = encodeURIComponent(sym);
@@ -345,7 +356,8 @@ async function planCard(el, sym) {
   const stat = { active: `<span class="sig BUY">ACTIVE</span>`, waiting: `<span class="sig HOLD">WAITING</span>`, off: `<span class="sig WAIT">OFF</span>` };
   const lvl = xs => xs.map(x => `${c}${num(x.price)} <span class="muted">${spct(x.price / p.price - 1)}${x.touches > 1 ? ` · ${x.touches} touches` : ""}</span>`).join(" &nbsp; ") || `<span class="muted">none in the past year</span>`;
   el.innerHTML = `<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap"><h3 style="margin:0">Trade plan <span class="muted">swing trade, days to weeks · daily candle of ${esc(p.as_of)}</span></h3><span class="sig ${PLAN_SIG[p.stance.level]}">${esc(p.stance.label)}</span></div>
-    <p style="margin:8px 0 12px">${esc(p.stance.text)}</p>
+    <p style="margin:8px 0 4px">${esc(p.stance.text)}</p>
+    <p style="margin:0 0 12px">${planSignals(p)}${planSignals(p) ? " &nbsp; " : ""}${esc(p.call)}</p>
     <div style="overflow-x:auto"><table><thead><tr><th>Setup</th><th>Status</th><th>Entry</th><th>Stop-loss</th><th>Target</th><th>Reward : risk</th><th>Shares</th><th>Position</th><th>Risk</th><th>Exit by</th></tr></thead><tbody>
     ${p.scenarios.map(s => s.entry == null ? `<tr><td><b>${esc(s.name)}</b></td><td>${stat.off}</td><td colspan="8" class="wrap">${esc(s.trigger)}</td></tr>`
       : `<tr${s.key === p.primary ? ' class="me"' : ""}><td title="${esc(s.rule)}"><b>${esc(s.name)}</b></td><td>${stat[s.status]}</td>
@@ -357,6 +369,7 @@ async function planCard(el, sym) {
     <div class="filters" style="margin:12px 0 0"><label>Your trading capital ${c}<input id="plc" type="number" min="0" step="1000" value="${p.capital}" style="width:130px"></label>
       <label>Risk per trade %<input id="plr" type="number" min="0.1" max="5" step="0.1" value="${p.risk}" style="width:90px"></label><button id="plgo">Resize</button>
       <a id="plch" class="note" style="color:var(--blue);cursor:pointer;margin-left:auto">Show these levels on the chart →</a></div>
+    <h3 style="margin:16px 0 0">Which indicators and numbers to use</h3>${planGuide(p)}
     <div class="grid g2" style="margin-top:14px">
       <div><h3>Indicator readings</h3><table class="ind"><tbody>${p.indicators.map(x => `<tr><td>${esc(x.name)}</td><td class="${x.tone}">${esc(x.value)}</td><td class="muted">${esc(x.note)}</td></tr>`).join("")}</tbody></table></div>
       <div><h3>Remarks</h3><ul class="reasons" style="margin-top:0">${p.remarks.map(([tone, tx]) => `<li class="${tone}">${esc(tx)}</li>`).join("")}</ul>
@@ -623,6 +636,10 @@ const TA = {
   roll(x, n, f) { return x.map((_, i) => i < n - 1 ? null : f(...x.slice(i - n + 1, i + 1))); },
   stoch(d, n, m) { const hh = TA.roll(d.h, n, Math.max), ll = TA.roll(d.l, n, Math.min), k = d.c.map((c, i) => hh[i] == null ? null : hh[i] === ll[i] ? 50 : (c - ll[i]) / (hh[i] - ll[i]) * 100);
     const from = k.findIndex(v => v != null), dd = TA.sma(k.map(v => v ?? 0), m).map((v, i) => i < from + m - 1 ? null : v); return { k, d: dd }; },
+  adx(d, n) { const pdm = [0], mdm = [0]; for (let i = 1; i < d.c.length; i++) { const up = d.h[i] - d.h[i - 1], dn = d.l[i - 1] - d.l[i]; pdm[i] = up > dn && up > 0 ? up : 0; mdm[i] = dn > up && dn > 0 ? dn : 0; }
+    const tr = TA.wilder(TA.tr(d), n, 1), p = TA.wilder(pdm, n, 1), m = TA.wilder(mdm, n, 1), di = x => x.map((v, i) => v == null || !tr[i] ? null : 100 * v / tr[i]), pdi = di(p), mdi = di(m);
+    const dx = pdi.map((v, i) => v == null || mdi[i] == null ? null : v + mdi[i] ? 100 * Math.abs(v - mdi[i]) / (v + mdi[i]) : 0), from = dx.findIndex(v => v != null);
+    return { adx: from < 0 ? dx : TA.wilder(dx.map(v => v ?? 0), n, from), pdi, mdi }; },
   obv(d) { let s = 0; return d.c.map((c, i) => s += !i ? 0 : c > d.c[i - 1] ? d.v[i] : c < d.c[i - 1] ? -d.v[i] : 0); },
   vwap(d, day) { let pv = 0, v = 0, cur = null; return d.c.map((c, i) => { const k = day(i); if (k !== cur) { cur = k; pv = v = 0; } pv += (d.h[i] + d.l[i] + c) / 3 * d.v[i]; v += d.v[i]; return v ? pv / v : null; }); },
   supertrend(d, n, m) { const atr = TA.atr(d, n), up = [], dn = []; let fu = null, fl = null, dir = 1;
@@ -649,6 +666,7 @@ const IND = {
   macd: { name: "MACD", full: "MACD", p: { f: 12, s: 26, g: 9 }, pane: true, out: (d, p, c) => { const m = TA.macd(d.c, p.f, p.s, p.g);
     return [{ n: "Hist", t: "hist", d: m.hist, cs: m.hist.map(v => v >= 0 ? "rgba(46,166,107,.6)" : "rgba(229,83,75,.6)") }, { n: "MACD", d: m.line, c }, { n: "Signal", d: m.sig, c: "#d9a441" }]; } },
   stoch: { name: "Stochastic", full: "Stochastic oscillator", p: { n: 14, m: 3 }, pane: true, lines: [20, 80], out: (d, p, c) => { const s = TA.stoch(d, p.n, p.m); return [{ n: "%K", d: s.k, c }, { n: "%D", d: s.d, c: "#d9a441" }]; } },
+  adx: { name: "ADX", full: "ADX (trend strength, with +DI / -DI)", p: { n: 14 }, pane: true, lines: [20], out: (d, p, c) => { const a = TA.adx(d, p.n); return [{ n: `ADX ${p.n}`, d: a.adx, c, w: 2 }, { n: "+DI", d: a.pdi, c: GREEN }, { n: "-DI", d: a.mdi, c: RED }]; } },
   atr: { name: "ATR", full: "ATR (average true range)", p: { n: 14 }, pane: true, out: (d, p, c) => [{ n: `ATR ${p.n}`, d: TA.atr(d, p.n), c }] },
   obv: { name: "OBV", full: "On-balance volume", p: {}, pane: true, out: (d, p, c) => [{ n: "OBV", d: TA.obv(d), c, big: true }] },
 };
@@ -675,23 +693,33 @@ async function chartView(sym) {
     <div id="cvchips" class="cvchips"></div>
     <div id="cvpl" class="cvpl hidden"></div>
     <div class="card cvcard" id="cvcard"><div id="cvleg" class="cvleg"></div><div id="lwc" class="lwc"><div class="spin">Loading candles…</div></div></div>
+    <div id="cvguide"></div>
     <p class="note" id="cvnote" style="margin-top:8px"></p>`;
   const cs = $("#cvs"); cs.value = sym.replace(".NS", "");
   let st; cs.oninput = () => { clearTimeout(st); st = setTimeout(async () => { if (!cs.value.trim()) return;
     try { const r = await api("/api/search?q=" + encodeURIComponent(cs.value)); const dl = $("#cvl"); if (dl) dl.innerHTML = r.slice(0, 12).map(x => `<option value="${esc((x.short || x.symbol).replace(".NS", ""))}">${esc(x.name)}</option>`).join(""); } catch (e) {} }, 200); };
   cs.onchange = cs.onkeydown = e => { if (e.type === "keydown" && e.key !== "Enter") return; const v = cs.value.trim(); if (v && v.toUpperCase() !== sym.replace(".NS", "")) location.hash = "#/chart/" + encodeURIComponent(v.toUpperCase()); };
   let D = null, main = null, plots = [], adding = false, PL = null;
-  const planOn = () => !!store("chartPlan"), planCache = S.plans || (S.plans = {});
+  const planOn = () => store("chartPlan") !== false, planCache = S.plans || (S.plans = {});
   const planPick = () => PL && PL.available ? PL.scenarios.find(s => s.key === PL.primary) : null;
   const planBox = () => { const el = $("#cvpl"); if (!el) return; el.classList.toggle("hidden", !planOn());
+    $("#cvguide").innerHTML = "";
     if (!planOn()) return;
     if (!PL) return el.innerHTML = `<span class="muted">Working out the trade plan…</span>`;
     if (PL.error || !PL.available) return el.innerHTML = `<span class="neu">Trade plan: ${esc(PL.error || PL.reason)}</span>`;
     const s = planPick(), c = cur(sym);
-    el.innerHTML = `<span class="sig ${PLAN_SIG[PL.stance.level]}">${esc(PL.stance.label)}</span> <span>${esc(PL.stance.text)}</span>
+    const open = store("chartGuide") !== false;
+    el.innerHTML = `<div>${planSignals(PL)}${planSignals(PL) ? " &nbsp; " : ""}<b>${esc(PL.call)}</b></div>
+      <div style="margin-top:4px"><span class="sig ${PLAN_SIG[PL.stance.level]}">${esc(PL.stance.label)}</span> <span>${esc(PL.stance.text)}</span></div>
       <div class="cvvals" style="margin-top:4px">${s ? `<span><b>${esc(s.name)}</b> <span class="muted">${s.status === "active" ? "active" : "waiting for its trigger"}</span></span><span style="color:var(--blue)">Entry ${c}${num(s.entry)}</span><span class="neg">Stop-loss ${c}${num(s.stop)} (${pct(s.stop_pct)})</span><span class="pos">Target ${c}${num(s.target)} (+${pct(s.target_pct)})</span><span>${num(s.size.qty, 0)} shares, ${money(s.size.risk, c)} at risk</span>` : ""}
         <span style="color:var(--amber)">Trailing stop for holders ${c}${num(PL.holder.trail)}</span><a href="#/stock/${encodeURIComponent(sym)}" style="color:var(--blue)">Remarks and all setups →</a></div>
-      <div class="note">Levels come from daily candles and are drawn on every timeframe. Dotted grey lines are support and resistance from the past year's swing highs and lows.</div>`; };
+      <div style="margin-top:8px;display:flex;gap:8px;flex-wrap:wrap;align-items:center"><button id="cvuse" class="primary" title="Replaces the indicators on the chart with the ones the checklist uses: SMA 20 / 50 / 200, Supertrend 10, 3, volume, RSI 14, MACD 12, 26, 9 and ADX 14">Put these indicators on the chart</button>
+        <button id="cvgd">${open ? "Hide" : "Show"} the entry / stop-loss / exit checklist below the chart</button>
+        <span class="note">From daily candles of ${esc(PL.as_of)}; drawn on every timeframe. Dotted grey lines are support and resistance.</span></div>
+`;
+    $("#cvguide").innerHTML = open ? `<div class="card" style="margin-top:12px"><h3 style="margin:0">Which indicators and numbers to use for ${esc(sym.replace(".NS", ""))}</h3>${planGuide(PL)}</div>` : "";
+    $("#cvgd").onclick = () => { store("chartGuide", !open); planBox(); };
+    $("#cvuse").onclick = () => { S.ind = PL.guide.chart.filter(x => IND[x.k]).map((x, i) => ({ k: x.k, p: { ...x.p }, ...(x.k === "vol" || x.k === "supertrend" ? {} : { c: PALETTE[i % PALETTE.length] }) })); chips(); build(); }; };
   const planLoad = async () => { if (!planOn()) return; const want = sym, key = sym + "|" + planQuery();
     if (!planCache[key]) { try { planCache[key] = await api(`/api/plan/${encodeURIComponent(want)}?${planQuery()}`); } catch (e) { if (e.auth) return; planCache[key] = { error: e.message }; } }
     if (want !== sym || !$("#lwc")) return; PL = planCache[key]; planBox(); build(); };

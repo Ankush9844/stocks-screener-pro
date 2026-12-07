@@ -218,6 +218,55 @@ def build(df: pd.DataFrame, market: dict | None = None, signals: dict | None = N
          "note": f"High of {_n(hi52)}. " + ("Near its high: strength, and little overhead supply." if price / hi52 - 1 > -0.05 else "Sellers who bought higher may be waiting on the way up.")},
     ]
 
+    # ---- decision guide: which indicator, which setting, which number, for entry, stop-loss and exit
+    it = lambda ind, setting, now, rule, state: {"ind": ind, "setting": setting, "now": now, "rule": rule, "state": state}
+    yn = lambda ok: "ok" if ok else "no"
+    entry = [
+        it("SMA", "200", f"price {_n(price)} vs {_n(s200)}", "Price above the 200-day average. Below it, do not buy.", yn(up)),
+        it("SMA", "50 and 200", f"{_n(s50)} vs {_n(s200)}", "50-day average above the 200-day average: the uptrend is established.", yn(s50 > s200)),
+        it("Supertrend", "10, 3", f"{'up' if st_dir > 0 else 'down'}, line {_n(st_line)}" if st_line else "n/a", "Line below the price (green).", yn(st_dir > 0)),
+        it("RSI", "14", f"{r:.0f}", "Between 40 and 70. Above 70 the move is late: wait for a dip. Below 40 momentum is against you.", yn(40 <= r <= 70)),
+        it("MACD", "12, 26, 9", f"histogram {m:+.2f}", "Histogram above zero, or below zero but rising for a pullback entry.", yn(m > 0 or m > mp)),
+        it("ADX", "14", f"{ax:.0f} (+DI {pdi:.0f}, -DI {mdi:.0f})", "Above 20 with +DI above -DI: a trend is in force and it points up.", yn(ax >= 20 and pdi > mdi)),
+        it("SMA + ATR", "20 and 14", f"{stretch:+.1f} ATR from the 20-day average ({_n(s20)})", f"No more than {STRETCHED_ATR:g} ATR above the 20-day average. Further than that is chasing.", yn(stretch <= STRETCHED_ATR)),
+        it("Volume", "20-day average", f"{vol_x:.1f}x" if vol_x is not None else "n/a", "At least 1.5x on the day of a breakout. A pullback entry does not need it.",
+           "info" if vol_x is None else "ok" if vol_x >= 1.5 else "warn"),
+    ]
+    met, of = sum(x["state"] == "ok" for x in entry[:-1]), len(entry) - 1
+    e0, sup = (primary or {}).get("entry") or price, (lv["support"] or [None])[0]
+    stop0 = e0 - swing.STOP_ATR * atr_now
+    stops = [
+        it("ATR", "14", f"ATR {_n(atr_now)}", f"Stop-loss = entry {_n(e0)} minus {swing.STOP_ATR:g} x ATR = {_n(stop0)} ({_p(stop0 / e0 - 1)}). This is the stop the plan and the Time Machine use.", "ok"),
+        it("Supertrend", "10, 3", _n(st_line) if st_line and st_dir > 0 else "n/a", "Alternative: exit on a close below the Supertrend line. It rises with the stock, so it also works as a trailing stop."
+           if st_dir > 0 else "Supertrend is down, so it gives no stop for a long trade.", "info"),
+        it("Support", f"swing lows, {PIVOT} candles each side", _n(sup["price"]) if sup else "none below", "A stop belongs below the nearest support, not above it. " +
+           ("The ATR stop is below it." if sup and stop0 < sup["price"] else "The ATR stop sits above this support: expect it to be tested, or use a smaller position with the stop just under the support."
+            if sup else "No swing low below the price in the past year."), "info" if not sup else "ok" if stop0 < sup["price"] else "warn"),
+    ]
+    rr, hold = (primary or {}).get("rr") or 2.0, (primary or {}).get("hold") or 20
+    exits = [
+        it("ATR", "14", _n(e0 + rr * (e0 - stop0)), f"Target = entry plus {rr:g} x the stop distance ({_p(rr * (e0 - stop0) / e0)}). Sell there.", "info"),
+        it("Time", f"{hold} trading days", "-", f"Not at stop or target after {hold} trading days: sell at the close. The setup has gone stale.", "info"),
+        it("Chandelier", f"{TRAIL_DAYS}, {TRAIL_ATR:g}", _n(trail), f"Trailing stop: highest high of {TRAIL_DAYS} days minus {TRAIL_ATR:g} x ATR. Exit on a close below it; raise it, never lower it.",
+           "warn" if price < trail else "ok"),
+        it("Supertrend", "10, 3", f"{'up' if st_dir > 0 else 'down'}", "Flips to down (line above the price): exit.", "warn" if st_dir < 0 else "ok"),
+        it("RSI", "14", f"{r:.0f}", "Above 75: the move is stretched. Tighten the stop to the trailing level instead of adding.", "warn" if r > 75 else "ok"),
+        it("MACD", "12, 26, 9", f"histogram {m:+.2f}", "Crosses below its signal line (histogram turns negative): momentum has turned. Tighten the stop.", "warn" if (mp > 0 >= m) else "ok"),
+        it("SMA", "200", _n(s200), "A close below the 200-day average ends the uptrend: exit whatever else says.", "warn" if not up else "ok"),
+    ]
+    guide = {"entry": entry, "stop": stops, "exit": exits, "met": met, "of": of,
+             "chart": [{"k": "vol", "p": {}}, {"k": "sma", "p": {"n": 20}}, {"k": "sma", "p": {"n": 50}}, {"k": "sma", "p": {"n": 200}}, {"k": "supertrend", "p": {"n": 10, "k": 3}},
+                       {"k": "rsi", "p": {"n": 14}}, {"k": "macd", "p": {"f": 12, "s": 26, "g": 9}}, {"k": "adx", "p": {"n": 14}}]}
+    sigs = {k: v.get("signal") for k, v in (signals or {}).items() if isinstance(v, dict)}
+    buys = [k for k in ("long", "medium", "short") if sigs.get(k) == "BUY"]
+    if buys:
+        call = (f"Buy signal on the {', '.join(buys)}-term view. " +
+                ("A setup is active, so there is an entry now: the levels are below." if live else
+                 f"{met} of {of} entry conditions are met, but no setup has triggered yet: the Buy signal says the picture is favourable, the trigger says when to act." if up else
+                 "But the price is below its 200-day average, so there is no swing entry: wait for it to get back above."))
+    else:
+        call = ("No Buy signal on any horizon. " + ("A setup is active: treat it as a short trade with a fixed exit." if live else f"{met} of {of} entry conditions are met."))
+
     # ---- remarks: what the readings mean for a trade, in order of importance
     rem = []
     if market and market.get("ok") is False:
@@ -258,7 +307,7 @@ def build(df: pd.DataFrame, market: dict | None = None, signals: dict | None = N
 
     return {"available": True, "as_of": df.index[-1].strftime("%Y-%m-%d"), "price": price, "atr": atr_now, "trend": trend,
             "sma20": s20, "sma50": s50, "sma200": s200, "stance": stance, "scenarios": sc, "primary": primary["key"] if primary else None,
-            "holder": holder, "indicators": ind, "remarks": rem, "levels": lv, "stop_atr": swing.STOP_ATR, "costs": swing.costs()["text"]}
+            "holder": holder, "indicators": ind, "guide": guide, "signals": sigs, "call": call, "remarks": rem, "levels": lv, "stop_atr": swing.STOP_ATR, "costs": swing.costs()["text"]}
 
 
 def sized(plan: dict, capital: float, risk: float) -> dict:
