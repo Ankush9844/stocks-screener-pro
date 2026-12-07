@@ -10,7 +10,7 @@ from fastapi import Body, Depends, FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
-from . import analysis, data, ipo, mf, supa, swing, universe
+from . import analysis, data, ipo, mf, plan, supa, swing, universe
 
 ACCESS_COOKIE, REFRESH_COOKIE = "sp_at", "sp_rt"
 
@@ -441,6 +441,36 @@ def _swing_scan_one(sym: str) -> dict:
 @app.get("/api/swing/market")
 def swing_market():
     return ok(cached("swing:market", 1800, lambda: swing.market(bench_df())))
+
+
+@app.get("/api/plan/{symbol}")
+def trade_plan(symbol: str, capital: float = Query(500000, ge=0, le=1e12), risk: float = Query(1.0, ge=0, le=5)):
+    """Trade plan for one ticker: indicator readings, remarks, and entry / stop / target for each Swing lab setup, sized
+    for `capital` at `risk`% per trade. Works from the cached daily candles; sizing is applied per request."""
+    sym = data.normalize(symbol)
+
+    def run():
+        try:
+            df = data.get_history(sym)
+        except Exception as e:
+            if data.rate_limited(e):
+                raise HTTPException(503, "Yahoo Finance is rate-limiting requests right now. Wait a minute and try again.")
+            raise
+        if df is None or df.empty:
+            raise HTTPException(404, f"No price data for '{sym}'. Check the ticker (NSE: RELIANCE.NS, BSE: RELIANCE.BO, US: us:AAPL).")
+        a = mkt = None
+        try:                                  # fundamentals and the Nifty check add remarks; the levels need neither
+            a = analyze(sym)
+        except Exception:
+            pass
+        try:
+            mkt = None if sym == data.BENCH else cached("swing:market", 1800, lambda: swing.market(bench_df()))
+        except Exception:
+            pass
+        return {"symbol": sym, "name": (a or {}).get("name") or sym,
+                **plan.build(df, mkt, (a or {}).get("signals"), ((a or {}).get("info") or {}).get("next_earnings"))}
+
+    return ok({**plan.sized(cached(f"plan:{sym}", 1800, run), capital, risk), "mode": data.mode()})
 
 
 @app.get("/api/swing/scan")

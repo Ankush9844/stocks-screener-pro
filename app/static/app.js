@@ -329,6 +329,46 @@ function trendBacktest(a) {
   }).catch(e => { const el = $("#bt"); if (el) el.textContent = e.message; });
 }
 
+// ---------------------------------------------------------------- trade plan
+// Indicator readings, remarks and entry / stop-loss / target for one stock, from /api/plan. The levels are the Swing lab
+// setups applied to this stock, sized with the same capital and risk-per-trade the Swing lab uses.
+const PLAN_SIG = { go: "BUY", watch: "HOLD", wait: "HOLD", avoid: "SELL" };
+const planQuery = () => `capital=${+localStorage.getItem("swingCapital") || 500000}&risk=${+localStorage.getItem("swingRisk") || 1}`;
+async function planCard(el, sym) {
+  if (!el) return;
+  const c = cur(sym), enc = encodeURIComponent(sym);
+  let p;
+  try { p = await api(`/api/plan/${enc}?${planQuery()}`); }
+  catch (e) { if (el.isConnected && !e.auth) el.innerHTML = `<h3>Trade plan</h3><p class="neg">${esc(e.message)}</p>`; return; }
+  if (!el.isConnected) return;
+  if (!p.available) return el.innerHTML = `<h3>Trade plan</h3><p class="neu">${esc(p.reason)}</p>`;
+  const stat = { active: `<span class="sig BUY">ACTIVE</span>`, waiting: `<span class="sig HOLD">WAITING</span>`, off: `<span class="sig WAIT">OFF</span>` };
+  const lvl = xs => xs.map(x => `${c}${num(x.price)} <span class="muted">${spct(x.price / p.price - 1)}${x.touches > 1 ? ` · ${x.touches} touches` : ""}</span>`).join(" &nbsp; ") || `<span class="muted">none in the past year</span>`;
+  el.innerHTML = `<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap"><h3 style="margin:0">Trade plan <span class="muted">swing trade, days to weeks · daily candle of ${esc(p.as_of)}</span></h3><span class="sig ${PLAN_SIG[p.stance.level]}">${esc(p.stance.label)}</span></div>
+    <p style="margin:8px 0 12px">${esc(p.stance.text)}</p>
+    <div style="overflow-x:auto"><table><thead><tr><th>Setup</th><th>Status</th><th>Entry</th><th>Stop-loss</th><th>Target</th><th>Reward : risk</th><th>Shares</th><th>Position</th><th>Risk</th><th>Exit by</th></tr></thead><tbody>
+    ${p.scenarios.map(s => s.entry == null ? `<tr><td><b>${esc(s.name)}</b></td><td>${stat.off}</td><td colspan="8" class="wrap">${esc(s.trigger)}</td></tr>`
+      : `<tr${s.key === p.primary ? ' class="me"' : ""}><td title="${esc(s.rule)}"><b>${esc(s.name)}</b></td><td>${stat[s.status]}</td>
+        <td>${c}${num(s.entry)} <span class="muted">${s.status === "active" ? "next open" : s.from_price ? spct(s.from_price) : "at the price"}</span></td>
+        <td class="neg">${c}${num(s.stop)} <span class="muted">${pct(s.stop_pct)}</span></td><td class="pos">${c}${num(s.target)} <span class="muted">+${pct(s.target_pct)}</span></td>
+        <td>${num(s.rr, 1)} : 1</td><td><b>${num(s.size.qty, 0)}</b>${s.size.capped ? ` <span class="muted" title="Limited by the ${pct(p.max_weight, 0)}-of-capital cap, so the risk is below your ${num(p.risk, 1)}%">capped</span>` : ""}</td>
+        <td>${money(s.size.value, c)}</td><td>${money(s.size.risk, c)}</td><td class="muted">${s.hold} days</td></tr>
+        <tr><td colspan="10" class="wrap"><b>${s.status === "active" ? "Signal" : "Trigger"}:</b> ${esc(s.trigger)}${s.note ? " " + esc(s.note) : ""}</td></tr>`).join("")}</tbody></table></div>
+    <div class="filters" style="margin:12px 0 0"><label>Your trading capital ${c}<input id="plc" type="number" min="0" step="1000" value="${p.capital}" style="width:130px"></label>
+      <label>Risk per trade %<input id="plr" type="number" min="0.1" max="5" step="0.1" value="${p.risk}" style="width:90px"></label><button id="plgo">Resize</button>
+      <a id="plch" class="note" style="color:var(--blue);cursor:pointer;margin-left:auto">Show these levels on the chart →</a></div>
+    <div class="grid g2" style="margin-top:14px">
+      <div><h3>Indicator readings</h3><table class="ind"><tbody>${p.indicators.map(x => `<tr><td>${esc(x.name)}</td><td class="${x.tone}">${esc(x.value)}</td><td class="muted">${esc(x.note)}</td></tr>`).join("")}</tbody></table></div>
+      <div><h3>Remarks</h3><ul class="reasons" style="margin-top:0">${p.remarks.map(([tone, tx]) => `<li class="${tone}">${esc(tx)}</li>`).join("")}</ul>
+        <h3 style="margin-top:14px">Support and resistance</h3><div class="kv" style="grid-template-columns:auto 1fr"><span>Resistance</span><span>${lvl(p.levels.resistance)}</span><span>Support</span><span>${lvl(p.levels.support)}</span></div>
+        <h3 style="margin-top:14px">If you already own it</h3><p style="margin:0" class="${p.holder.level === "exit" ? "neg" : ""}">${esc(p.holder.text)}</p></div>
+    </div>
+    <p class="note" style="margin:12px 0 0">The setups and their exits are the ones in <a href="#/swing" style="color:var(--blue)">Swing lab</a>: run its Time Machine to see whether each one made money in the past before acting on it. “Waiting” levels are estimates at the trigger and move every day; the highlighted row is the setup closest to the price. Levels come from daily candles (ATR = average true range, the stock's typical daily move). ${esc(p.costs)} A plan built from rules, not advice.</p>`;
+  $("#plgo", el).onclick = () => { const cap = Math.max(0, +$("#plc", el).value || 0), rk = Math.min(5, Math.max(0, +$("#plr", el).value || 0));
+    localStorage.setItem("swingCapital", cap); localStorage.setItem("swingRisk", rk); if (STATE.swing) Object.assign(STATE.swing, { capital: cap, risk: rk }); planCard(el, sym); };
+  $("#plch", el).onclick = () => { store("chartPlan", true); location.hash = "#/chart/" + enc; };
+}
+
 const sigCardFor = (a, c) => k => { const s = a.signals[k];
   return `<div class="card"><div style="display:flex;justify-content:space-between;align-items:center"><h3 style="margin:0">${esc(s.horizon)}</h3>${sigBadge(s.signal)}</div>
   ${s.score != null ? `<div class="row"><span class="n">Score</span><span class="b">${bar(s.score)}</span><span class="s">${num(s.score, 0)}</span></div>` : ""}
@@ -360,6 +400,7 @@ async function stockView(sym) {
       <button id="wl">${watched ? "★ In watchlist" : "☆ Add to watchlist"}</button> <button id="addp" class="primary">+ Add to portfolio</button></div></div>
   <div class="grid g3">${["long", "medium", "short"].map(sigCard).join("")}</div>
   ${hist.length ? `<p class="note" style="margin:10px 0 0">Signal history: ${hist.slice(0, 4).map(c => `${esc(c.date)} ${esc(c.horizon)} ${esc(c.from)} → <b>${esc(c.to)}</b>`).join(" · ")}</p>` : ""}
+  <div class="card plan" id="plan" style="margin-top:14px"><h3>Trade plan</h3><div class="muted">Working out entry, stop-loss and target…</div></div>
   <div class="grid g2" style="margin-top:14px">
     <div class="card"><h3>Fair value (3 simple models)</h3>
       ${fv.value ? `<div class="stat"><span class="v">${c}${num(fv.value, 0)}</span> <span class="muted">median of models · confidence ${esc(fv.confidence)}</span> · ${spct(fv.upside, 0)} vs price</div>
@@ -393,6 +434,7 @@ async function stockView(sym) {
   $("#addp").onclick = () => { sessionStorage.setItem("prefill", JSON.stringify({ symbol: a.symbol, price: a.price })); location.hash = "#/portfolio"; };
   priceCharts(a);
   trendBacktest(a);
+  planCard($("#plan"), a.symbol);
   api("/api/financials/" + encodeURIComponent(a.symbol)).then(f => financialsCard($("#fin"), f)).catch(e => { const el = $("#fin"); if (el) el.textContent = e.message; });
   api("/api/peers/" + encodeURIComponent(a.symbol)).then(p => peersCard($("#peers"), p, a.symbol)).catch(e => { const el = $("#peers"); if (el) el.textContent = e.message; });
   api("/api/extras/" + encodeURIComponent(a.symbol)).then(x => extrasCards($("#extras"), x, a)).catch(e => { const el = $("#extras"); if (el) el.innerHTML = `<div class="card neg">${esc(e.message)}</div>`; });
@@ -441,6 +483,7 @@ function etfView(a) {
       <button id="wl">${watched ? "★ In watchlist" : "☆ Add to watchlist"}</button> <button id="addp" class="primary">+ Add to portfolio</button></div></div>
   <div class="grid g3">${["long", "medium", "short"].map(sigCardFor(a, c)).join("")}</div>
   ${hist.length ? `<p class="note" style="margin:10px 0 0">Signal history: ${hist.slice(0, 4).map(x => `${esc(x.date)} ${esc(x.horizon)} ${esc(x.from)} → <b>${esc(x.to)}</b>`).join(" · ")}</p>` : ""}
+  <div class="card plan" id="plan" style="margin-top:14px"><h3>Trade plan</h3><div class="muted">Working out entry, stop-loss and target…</div></div>
   <div class="grid g2" style="margin-top:14px">
     <div class="card"><h3>Returns vs Nifty 50</h3><table><thead><tr><th></th>${periods.map(p => `<th>${p}</th>`).join("")}</tr></thead><tbody>
       <tr><td>This ETF</td>${periods.map(p => `<td>${spct(r[p], 1)}</td>`).join("")}</tr>
@@ -464,6 +507,7 @@ function etfView(a) {
   $("#addp").onclick = () => { sessionStorage.setItem("prefill", JSON.stringify({ symbol: a.symbol, price: a.price })); location.hash = "#/portfolio"; };
   priceCharts(a);
   trendBacktest(a);
+  planCard($("#plan"), a.symbol);
   api("/api/peers/" + encodeURIComponent(a.symbol)).then(p => {
     const el = $("#peers"); if (!el) return;
     if (!p.peers.length) return el.innerHTML = `<p class="neu">No other ${esc(p.sector)} ETFs in the list.</p>`;
@@ -624,17 +668,33 @@ async function chartView(sym) {
       <select id="cvty" title="Chart type"><option value="candles">Candles</option><option value="heikin">Heikin Ashi</option><option value="bars">Bars</option><option value="line">Line</option><option value="area">Area</option></select>
       <select id="cvadd"><option value="">+ Indicator</option>${Object.entries(IND).map(([k, v]) => `<option value="${k}">${v.full}</option>`).join("")}</select>
       <button id="cvlvl" title="Then click the chart at the price where you want a horizontal line">+ Price level</button>
+      <button id="cvplan" title="Draw the trade plan on the chart: entry, stop-loss and target of the nearest setup, the trailing stop, and support / resistance (from daily candles)">Trade plan</button>
       <button id="cvlog" title="Logarithmic price scale: equal percentage moves look equal">Log</button>
       <button id="cvfit" title="Show all the candles">Fit</button><button id="cvfs">Full screen</button>
       <a id="cvopen" class="note" style="margin-left:auto;color:var(--blue)"></a></div>
     <div id="cvchips" class="cvchips"></div>
+    <div id="cvpl" class="cvpl hidden"></div>
     <div class="card cvcard" id="cvcard"><div id="cvleg" class="cvleg"></div><div id="lwc" class="lwc"><div class="spin">Loading candles…</div></div></div>
     <p class="note" id="cvnote" style="margin-top:8px"></p>`;
   const cs = $("#cvs"); cs.value = sym.replace(".NS", "");
   let st; cs.oninput = () => { clearTimeout(st); st = setTimeout(async () => { if (!cs.value.trim()) return;
     try { const r = await api("/api/search?q=" + encodeURIComponent(cs.value)); const dl = $("#cvl"); if (dl) dl.innerHTML = r.slice(0, 12).map(x => `<option value="${esc((x.short || x.symbol).replace(".NS", ""))}">${esc(x.name)}</option>`).join(""); } catch (e) {} }, 200); };
   cs.onchange = cs.onkeydown = e => { if (e.type === "keydown" && e.key !== "Enter") return; const v = cs.value.trim(); if (v && v.toUpperCase() !== sym.replace(".NS", "")) location.hash = "#/chart/" + encodeURIComponent(v.toUpperCase()); };
-  let D = null, main = null, plots = [], adding = false;
+  let D = null, main = null, plots = [], adding = false, PL = null;
+  const planOn = () => !!store("chartPlan"), planCache = S.plans || (S.plans = {});
+  const planPick = () => PL && PL.available ? PL.scenarios.find(s => s.key === PL.primary) : null;
+  const planBox = () => { const el = $("#cvpl"); if (!el) return; el.classList.toggle("hidden", !planOn());
+    if (!planOn()) return;
+    if (!PL) return el.innerHTML = `<span class="muted">Working out the trade plan…</span>`;
+    if (PL.error || !PL.available) return el.innerHTML = `<span class="neu">Trade plan: ${esc(PL.error || PL.reason)}</span>`;
+    const s = planPick(), c = cur(sym);
+    el.innerHTML = `<span class="sig ${PLAN_SIG[PL.stance.level]}">${esc(PL.stance.label)}</span> <span>${esc(PL.stance.text)}</span>
+      <div class="cvvals" style="margin-top:4px">${s ? `<span><b>${esc(s.name)}</b> <span class="muted">${s.status === "active" ? "active" : "waiting for its trigger"}</span></span><span style="color:var(--blue)">Entry ${c}${num(s.entry)}</span><span class="neg">Stop-loss ${c}${num(s.stop)} (${pct(s.stop_pct)})</span><span class="pos">Target ${c}${num(s.target)} (+${pct(s.target_pct)})</span><span>${num(s.size.qty, 0)} shares, ${money(s.size.risk, c)} at risk</span>` : ""}
+        <span style="color:var(--amber)">Trailing stop for holders ${c}${num(PL.holder.trail)}</span><a href="#/stock/${encodeURIComponent(sym)}" style="color:var(--blue)">Remarks and all setups →</a></div>
+      <div class="note">Levels come from daily candles and are drawn on every timeframe. Dotted grey lines are support and resistance from the past year's swing highs and lows.</div>`; };
+  const planLoad = async () => { if (!planOn()) return; const want = sym, key = sym + "|" + planQuery();
+    if (!planCache[key]) { try { planCache[key] = await api(`/api/plan/${encodeURIComponent(want)}?${planQuery()}`); } catch (e) { if (e.auth) return; planCache[key] = { error: e.message }; } }
+    if (want !== sym || !$("#lwc")) return; PL = planCache[key]; planBox(); build(); };
   const levels = () => store("chartLv:" + sym) || [];
   const fmt = (v, big) => v == null ? "-" : big || Math.abs(v) >= 1e7 ? (v / 1e7).toFixed(2) + " Cr" : Math.abs(v) >= 1e5 ? (v / 1e5).toFixed(2) + " L" : num(v, 2);
   const when = i => D.intraday ? new Date(D.t[i] * 1000).toISOString().slice(0, 16).replace("T", " ") : D.t[i];
@@ -677,6 +737,13 @@ async function chartView(sym) {
     // Log scale for the price pane only (oscillators go below zero). Set after the other panes exist: a pane made later would inherit it.
     if (S.log) main.priceScale().applyOptions({ mode: L.PriceScaleMode.Logarithmic });
     levels().forEach(v => main.createPriceLine({ price: v, color: css("--amber"), lineWidth: 1, lineStyle: L.LineStyle.Dashed, axisLabelVisible: true }));
+    if (planOn() && PL && PL.available) { const s = planPick(), pl = (price, color, title, style, label = true) => main.createPriceLine({ price, color, title, lineWidth: 1, lineStyle: style, axisLabelVisible: label });
+      PL.levels.resistance.forEach(x => pl(x.price, css("--muted"), "Resistance", L.LineStyle.Dotted, false));
+      PL.levels.support.forEach(x => pl(x.price, css("--muted"), "Support", L.LineStyle.Dotted, false));
+      pl(PL.holder.trail, css("--amber"), "Trailing stop", L.LineStyle.SparseDotted);
+      if (s) { pl(s.entry, css("--blue"), "Entry", L.LineStyle.Solid); pl(s.stop, css("--red"), "Stop-loss", L.LineStyle.Solid); pl(s.target, css("--green"), "Target", L.LineStyle.Solid);
+        // price lines do not stretch the scale on their own: keep stop and target in view
+        main.applyOptions({ autoscaleInfoProvider: orig => { const r = orig(); if (r && r.priceRange) { r.priceRange.minValue = Math.min(r.priceRange.minValue, s.stop); r.priceRange.maxValue = Math.max(r.priceRange.maxValue, s.target); } return r; } }); } }
     const n = D.t.length; chart.timeScale().setVisibleLogicalRange(keep || { from: Math.max(0, n - 190), to: n + 6 });
     chart.subscribeCrosshairMove(e => legend(e.logical == null ? null : Math.round(e.logical)));
     chart.subscribeClick(e => { if (!adding || !e.point || (e.paneIndex ?? 0) !== 0) return; const v = main.coordinateToPrice(e.point.y); if (v == null) return;
@@ -686,7 +753,7 @@ async function chartView(sym) {
   const chips = () => {
     store("chartInd", S.ind);
     $("#cvlvl").classList.toggle("on", adding); $("#cvlvl").textContent = adding ? "Click on the chart…" : "+ Price level";
-    $("#cvlog").classList.toggle("on", S.log);
+    $("#cvlog").classList.toggle("on", S.log); $("#cvplan").classList.toggle("on", planOn());
     $("#cvtf").querySelectorAll("button").forEach(b => b.classList.toggle("on", b.dataset.tf === S.tf));
     $("#cvchips").innerHTML = S.ind.map((x, i) => { const def = IND[x.k], off = def.intraday && D && !D.intraday;
       return `<span class="chip${off ? " off" : ""}" title="${esc(def.full)}${off ? ": shown on 5m, 15m and 1h only" : ""}">${x.c ? `<input type="color" value="${x.c}" data-i="${i}" title="Colour">` : ""}${def.name}
@@ -702,7 +769,8 @@ async function chartView(sym) {
     sym = D.symbol; store("chartSym", sym);
     const o = $("#cvopen"); o.href = "#/stock/" + encodeURIComponent(sym); o.textContent = sym.startsWith("^") ? "" : "Signals and fundamentals for " + sym.replace(".NS", "") + " →";
     $("#cvnote").textContent = `${D.t.length} candles from Yahoo Finance${D.mode === "demo" ? " (demo: made-up prices)" : ""}, delayed by 15 minutes or more${D.intraday ? "; times are exchange local time. Yahoo keeps about a month of 5-minute, 60 days of 15-minute and a year of hourly candles" : "; daily prices are adjusted for splits and dividends"}. Scroll to zoom, drag to pan, drag the line between panes to resize them. Indicators and price levels are saved in this browser.`;
-    chips(); build();
+    PL = planCache[sym + "|" + planQuery()] || null;
+    chips(); build(); planBox(); planLoad();
   };
   $("#cvty").value = S.type;
   $("#cvty").onchange = e => { S.type = e.target.value; store("chartType", S.type); build(); };
@@ -711,6 +779,7 @@ async function chartView(sym) {
     const used = new Set(S.ind.map(x => x.c)); S.ind.push({ k, p: { ...IND[k].p }, ...(k === "vol" || k === "supertrend" ? {} : { c: PALETTE.find(c => !used.has(c)) || PALETTE[S.ind.length % PALETTE.length] }) }); chips(); build(); };
   $("#cvlvl").onclick = () => { adding = !adding; chips(); };
   $("#cvlog").onclick = () => { S.log = !S.log; chips(); build(); };
+  $("#cvplan").onclick = () => { store("chartPlan", !planOn()); chips(); planBox(); PL ? build() : planOn() && planLoad(); };
   $("#cvfit").onclick = () => STATE.lwc && STATE.lwc.timeScale().fitContent();
   $("#cvfs").onclick = () => document.fullscreenElement ? document.exitFullscreen() : $("#cvcard").requestFullscreen?.();
   $("#cvchips").onclick = e => { const rm = e.target.dataset.rm, lv = e.target.dataset.lv;
