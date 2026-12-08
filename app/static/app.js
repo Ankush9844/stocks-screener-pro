@@ -576,15 +576,18 @@ async function etfsView(refresh) {
   }
   const d = STATE.etfs, rows = d.rows, short = s => s.replace(".NS", "");
   const catShort = x => ({ "Broad market (large cap)": "Large-cap index", "Broad market (mid / small cap)": "Mid/small index", "Sector / thematic": "Sector", "Factor / smart beta": "Factor", "Debt / liquid": "Debt" }[x] || x);
+  const picks = new Set((store("etfPicks") || []).filter(s => rows.some(r => r.symbol === s)));     // "My list" for the allocator
   const best = [...rows].filter(r => r.cagr_3y != null).sort((a, b) => b.cagr_3y - a.cagr_3y).slice(0, 5);
   const core = rows.filter(r => r.role === "core");
   view.innerHTML = `
   <h2>ETFs</h2><p class="sub">${rows.length} NSE-listed ETFs analysed ${d.failed.length ? `(${d.failed.length} failed: ${esc(d.failed.map(short).join(", "))})` : ""} · as of ${esc(d.as_of)}. ETFs have no company fundamentals, so they are judged on returns, risk, liquidity and their role in a portfolio. Click a row to open.</p>
   <div class="card" style="margin-bottom:16px"><h3>ETF allocator: how to split your money</h3>
-    <p class="note">Enter the amount you want to invest. The app picks a few ETFs from the list below and gives each a weight from today's market reading: each ETF's trend and momentum, its volatility and liquidity, and whether the Nifty is above its 200-day average.</p>
+    <p class="note">Enter the amount you want to invest. The app picks a few ETFs from the list below, or uses the ones you tick yourself, and gives each a weight from today's market reading: each ETF's trend and momentum, its volatility and liquidity, and whether the Nifty is above its 200-day average.</p>
     <div class="filters" style="margin-top:10px"><label>Amount to invest ₹<input id="eac" type="number" min="0" step="1000" value="${+localStorage.getItem("etfCapital") || +localStorage.getItem("swingCapital") || 500000}" style="width:130px"></label>
       <label>Profile<select id="eap">${[["conservative", "Conservative"], ["balanced", "Balanced"], ["aggressive", "Aggressive"]].map(([k, l]) => `<option value="${k}" ${k === (localStorage.getItem("etfProfile") || "balanced") ? "selected" : ""}>${l}</option>`).join("")}</select></label>
-      <button class="primary" id="eago">Update</button></div>
+      <label>ETFs to split across<select id="eam"><option value="auto">App's picks</option><option value="mine" ${localStorage.getItem("etfMode") === "mine" ? "selected" : ""}>My list</option></select></label>
+      <button class="primary" id="eago">Update</button><button id="eabuy" title="Replace my list with every ETF whose medium-term signal is BUY right now">Tick all BUY signals</button><button id="eaclr">Clear my list</button></div>
+    <p class="note" id="eacnt" style="margin:0 0 10px"></p>
     <div id="eal"><div class="spin">Working out the split…</div></div></div>
   <div class="grid g3" style="margin-bottom:16px">
     <div class="card"><h3>Core index ETFs</h3>${core.map(r => `<a class="pill" href="#/stock/${encodeURIComponent(r.symbol)}">${esc(short(r.symbol))} · ${spct(r.ret_1y, 0)}</a>`).join("")}<p class="note">Broad-market trackers: the default long-term holding and the benchmark for everything else. 1-year return shown.</p></div>
@@ -598,45 +601,52 @@ async function etfsView(refresh) {
     <button id="eref" title="Refetch prices from the source">Refresh data</button>
   </div>
   <div class="tablewrap"><table><thead><tr id="ehead"></tr></thead><tbody id="ebody"></tbody></table></div>`;
-  const cols = [["symbol", "ETF"], ["category", "Category"], ["price", "Price"], ["change_1d", "1D"], ["ret_1m", "1M"], ["ret_6m", "6M"], ["ret_1y", "1Y"], ["vs_nifty_1y", "vs Nifty 1Y"], ["cagr_3y", "3Y CAGR"], ["volatility", "Volatility"], ["max_drawdown", "Max DD"], ["avg_traded_value", "Traded/day"], ["trend", "Trend"], ["sig", "Medium"], ["short", "Short"]];
+  const cols = [["pick", "My list"], ["symbol", "ETF"], ["category", "Category"], ["price", "Price"], ["change_1d", "1D"], ["ret_1m", "1M"], ["ret_6m", "6M"], ["ret_1y", "1Y"], ["vs_nifty_1y", "vs Nifty 1Y"], ["cagr_3y", "3Y CAGR"], ["volatility", "Volatility"], ["max_drawdown", "Max DD"], ["avg_traded_value", "Traded/day"], ["trend", "Trend"], ["sig", "Medium"], ["short", "Short"]];
   if (!STATE.esort) STATE.esort = { k: "ret_1y", dir: -1 };
   const draw = () => {
     const cat = $("#ecat").value, sg = $("#esig").value, lq = $("#eliq").value;
     const r = rows.filter(x => (!cat || x.category === cat) && (!sg || x.signals.medium.signal === sg) && (lq !== "liquid" || !x.thin));
     const { k, dir } = STATE.esort;
-    const val = x => k === "sig" ? x.signals.medium.score : k === "short" ? x.signals.short.score : x[k];
+    const val = x => k === "pick" ? +picks.has(x.symbol) : k === "sig" ? x.signals.medium.score : k === "short" ? x.signals.short.score : x[k];
     r.sort((a, b) => { const A = val(a), B = val(b); if (A == null) return 1; if (B == null) return -1; return (A > B ? 1 : A < B ? -1 : 0) * dir; });
     $("#ehead").innerHTML = cols.map(([k2, l]) => `<th data-k="${k2}">${l}${k === k2 ? (dir > 0 ? " ▲" : " ▼") : ""}</th>`).join("");
-    $("#ebody").innerHTML = r.map(x => `<tr class="click" data-s="${esc(x.symbol)}"><td><b>${esc(short(x.symbol))}</b> <span class="muted">${esc(x.name)}</span></td><td class="muted">${esc(catShort(x.category))}${x.role === "core" ? " · core" : ""}</td>
+    $("#ebody").innerHTML = r.map(x => `<tr class="click" data-s="${esc(x.symbol)}"><td style="text-align:center"><input type="checkbox" data-pick="${esc(x.symbol)}" ${picks.has(x.symbol) ? "checked" : ""} title="Tick to put this ETF on my list for the allocator"></td><td><b>${esc(short(x.symbol))}</b> <span class="muted">${esc(x.name)}</span></td><td class="muted">${esc(catShort(x.category))}${x.role === "core" ? " · core" : ""}</td>
       <td>${num(x.price)}</td><td>${spct(x.change_1d)}</td><td>${spct(x.ret_1m, 0)}</td><td>${spct(x.ret_6m, 0)}</td><td>${spct(x.ret_1y, 0)}</td><td>${spct(x.vs_nifty_1y, 0)}</td><td>${spct(x.cagr_3y, 1)}</td><td>${pct(x.volatility, 0)}</td><td class="neg">${pct(x.max_drawdown, 0)}</td>
       <td>${x.avg_traded_value == null ? "-" : cr(x.avg_traded_value)}${x.thin ? ' <span class="neg" title="Under ₹1 Cr a day: wide spreads likely">thin</span>' : ""}</td><td>${esc(x.trend)}</td><td>${sigBadge(x.signals.medium.signal)}</td><td>${sigBadge(x.signals.short.signal)}</td></tr>`).join("")
-      || `<tr><td colspan="15" class="neu">No ETFs match these filters.</td></tr>`;
+      || `<tr><td colspan="16" class="neu">No ETFs match these filters.</td></tr>`;
   };
   draw();
   view.querySelectorAll("#efil select").forEach(el => el.addEventListener("input", draw));
   $("#eref").onclick = () => etfsView(true);
   $("#ehead").onclick = e => { const k = e.target.dataset.k; if (!k) return; STATE.esort = { k, dir: STATE.esort.k === k ? -STATE.esort.dir : -1 }; draw(); };
-  $("#ebody").onclick = e => { const t = e.target.closest("tr[data-s]"); if (t) location.hash = "#/stock/" + encodeURIComponent(t.dataset.s); };
+  $("#ebody").onclick = e => { if (e.target.closest("input")) return; const t = e.target.closest("tr[data-s]"); if (t) location.hash = "#/stock/" + encodeURIComponent(t.dataset.s); };
+  const buys = rows.filter(r => r.signals.medium.signal === "BUY");
   const allocate = async () => {
-    const capital = Math.max(0, +$("#eac").value || 0), profile = $("#eap").value;
-    localStorage.setItem("etfCapital", capital); localStorage.setItem("etfProfile", profile);
+    const capital = Math.max(0, +$("#eac").value || 0), profile = $("#eap").value, mine = $("#eam").value === "mine";
+    localStorage.setItem("etfCapital", capital); localStorage.setItem("etfProfile", profile); localStorage.setItem("etfMode", mine ? "mine" : "auto");
+    $("#eacnt").innerHTML = `My list: <b>${picks.size}</b> ETF${picks.size === 1 ? "" : "s"} ticked${mine ? "" : " (not used while “App's picks” is chosen)"}. Tick boxes in the table below to add or remove ETFs, or press “Tick all BUY signals” (${buys.length} ETF${buys.length === 1 ? " has" : "s have"} a medium-term BUY now).`;
+    if (mine && !picks.size) { STATE.allocpoll = null; $("#eal").innerHTML = `<p class="neu">Your list is empty. Tick ETFs in the table below, or press “Tick all BUY signals”.</p>`; return; }
     try {
-      const d = await screen(`/api/etfs/allocate?capital=${capital}&profile=${profile}`, false, "the ETF list", { el: $("#eal"), key: "allocpoll" });
+      const d = await screen(`/api/etfs/allocate?capital=${capital}&profile=${profile}${mine ? "&symbols=" + encodeURIComponent([...picks].join(",")) : ""}`, false, "the ETF list", { el: $("#eal"), key: "allocpoll" });
       if (d && $("#eal")) $("#eal").innerHTML = allocView(d.plan, d.progress, short);
     } catch (e) { const el = $("#eal"); if (el && !e.auth) el.innerHTML = `<p class="neg">${esc(e.message)}</p>`; }
   };
   $("#eago").onclick = allocate;
   $("#eac").onkeydown = e => { if (e.key === "Enter") allocate(); };
-  $("#eap").onchange = allocate;
+  $("#eap").onchange = $("#eam").onchange = allocate;
+  const setPicks = redraw => { store("etfPicks", [...picks]); $("#eam").value = "mine"; if (redraw) draw(); allocate(); };
+  $("#eabuy").onclick = () => { picks.clear(); buys.forEach(r => picks.add(r.symbol)); setPicks(true); };
+  $("#eaclr").onclick = () => { picks.clear(); setPicks(true); };
+  $("#ebody").onchange = e => { const b = e.target.closest("input[data-pick]"); if (!b) return; b.checked ? picks.add(b.dataset.pick) : picks.delete(b.dataset.pick); setPicks(false); };
   $("#eal").onclick = e => { const t = e.target.closest("tr[data-s]"); if (t) location.hash = "#/stock/" + encodeURIComponent(t.dataset.s); };
   allocate();
 }
 
 function allocView(p, progress, short) {
   if (!p) return `<p class="neg">${esc(progress?.error || "The ETF list did not finish loading. Use Refresh data below and try again.")}</p>`;
-  if (!p.rows.length) return `<p class="neu">No ETF prices to work with yet.</p>`;
+  if (!p.rows.length) return `<p class="neu">${p.custom ? "None of the ETFs on your list has price data yet." : "No ETF prices to work with yet."}</p>`;
   const used = p.sleeves.filter(s => s.weight > 0 || s.base > 0), color = k => PALETTE[p.sleeves.findIndex(s => s.key === k) % PALETTE.length];
-  return `<p class="note" style="margin:0 0 8px"><b>${esc(p.profiles[p.profile].name)}</b>: ${esc(p.profiles[p.profile].text)} ${money(p.capital)} across ${p.rows.length} ETFs.</p>
+  return `<p class="note" style="margin:0 0 8px"><b>${esc(p.profiles[p.profile].name)}</b>: ${esc(p.profiles[p.profile].text)} ${money(p.capital)} across ${p.custom ? `the ${p.rows.length} ETF${p.rows.length === 1 ? "" : "s"} on your list` : `${p.rows.length} ETFs`}.</p>
   <div style="display:flex;height:14px;border-radius:7px;overflow:hidden;margin-bottom:6px">${used.filter(s => s.weight > 0).map(s => `<i title="${esc(s.name)} ${pct(s.weight, 0)}" style="width:${(s.weight * 100).toFixed(2)}%;background:${color(s.key)}"></i>`).join("")}</div>
   <div style="margin-bottom:10px">${used.map(s => `<span class="pill"><i style="display:inline-block;width:8px;height:8px;border-radius:50%;background:${color(s.key)};margin-right:5px"></i>${esc(s.name)} <b>${pct(s.weight, 0)}</b>${Math.abs(s.weight - s.base) >= 0.005 ? ` <span class="muted">normally ${pct(s.base, 0)}</span>` : ""}</span>`).join("")}</div>
   <div class="tablewrap" style="max-height:none"><table><thead><tr><th>ETF</th><th>Sleeve</th><th>Trend</th><th>Weight</th><th>Amount</th><th>Price</th><th>Units</th><th>Invested</th><th style="text-align:left">Why this weight</th></tr></thead><tbody>

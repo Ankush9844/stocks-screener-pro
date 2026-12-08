@@ -13,6 +13,10 @@ The rules, in the order they are applied:
 6. Weights become whole units at the last price. Rupees lost to rounding down buy one more unit of whichever pick is
    furthest below its amount; what still cannot buy a unit is reported as left over.
 
+With your own list of ETFs (`symbols`), step 2 is skipped: every ETF you chose is used, the profile's weights are rescaled
+over the sleeves your list covers, and if the list has no cash ETF nothing is parked: the whole amount is split across
+your ETFs, with weaker trends getting the smaller share.
+
 Everything is a plain rule you can read and change. It is research input, not advice."""
 from __future__ import annotations
 import math
@@ -66,18 +70,30 @@ def _pick(rows: list[dict], n: int) -> list[dict]:
     return sorted(cands, key=lambda r: (-(r["score"] if r.get("score") is not None else -1), r["symbol"]))[:n]
 
 
-def build(rows: list[dict], capital: float, profile: str = "balanced", market: dict | None = None) -> dict:
-    """rows: ETF screener rows (main.etf_row). Returns the picks with weight, rupees and units, plus the sleeve totals."""
+def build(rows: list[dict], capital: float, profile: str = "balanced", market: dict | None = None,
+          symbols: list[str] | None = None) -> dict:
+    """rows: ETF screener rows (main.etf_row). Returns the picks with weight, rupees and units, plus the sleeve totals.
+    `symbols` restricts the split to the ETFs the user chose (all of them are used); None lets the rules pick."""
     profile = profile if profile in PROFILES else "balanced"
     base = PROFILES[profile]["weights"]
+    custom, missing = symbols is not None, []
+    if custom:
+        have = {r["symbol"] for r in rows if (r.get("price") or 0) > 0}
+        missing = [s for s in dict.fromkeys(symbols) if s not in have]
+        rows = [r for r in rows if r["symbol"] in set(symbols)]
     weak = bool(market) and market.get("ok") is False
     grouped: dict = {k: [] for k in SLEEVES}
     for r in rows:
         if (r.get("price") or 0) > 0:
             grouped[_sleeve_of(r)].append(r)
+    if custom:                                              # the profile's weights, rescaled over the sleeves the list covers
+        live = {k: base[k] for k in SLEEVES if grouped[k]}
+        tot = sum(live.values())
+        base = {k: ((live[k] / tot) if tot else 1 / len(live)) if k in live else 0.0 for k in SLEEVES}
     picks, held_back = [], 0.0
     for key, (name, _, n, indian) in SLEEVES.items():
-        chosen = _pick(grouped[key], n)
+        chosen = sorted(grouped[key], key=lambda r: (-(r["score"] if r.get("score") is not None else -1), r["symbol"])) if custom \
+            else _pick(grouped[key], n)
         if not chosen:
             held_back += base[key]
             continue
@@ -104,6 +120,12 @@ def build(rows: list[dict], capital: float, profile: str = "balanced", market: d
                           "thin": bool(r.get("thin")), "normal": normal, "weight": w, "why": why})
     cash = next((p for p in picks if p["sleeve"] == "cash"), None)
     parked = held_back if held_back > DUST else 0.0
+    spread = custom and not cash and parked > 0 and bool(picks)
+    if spread:                                              # no cash ETF on the user's list: split everything across the list
+        tot = sum(p["weight"] for p in picks)
+        for p in picks:
+            p["weight"] /= tot
+        parked = 0.0
     if cash and parked:
         cash["weight"] += parked
         cash["why"] = (f"{cash['why']} " if cash["normal"] > DUST else "Overnight-rate ETF. ") + \
@@ -133,11 +155,23 @@ def build(rows: list[dict], capital: float, profile: str = "balanced", market: d
         notes.append(f"{parked * 100:.0f}% of the money is held back from ETFs whose trend is weak" +
                      (f" and parked in {cash['symbol'].replace('.NS', '')}. Shift it into those ETFs in stages as their signals improve."
                       if cash else ". There is no cash ETF in your list, so keep that part in the bank for now."))
-    notes += ["Where several ETFs track the same index, the most heavily traded one is used. Expense ratio and tracking error are "
+    if spread:
+        notes.append("Your list has no cash ETF, so nothing is held back: ETFs in a weaker trend get a smaller share and the "
+                     "difference goes to the rest of your list. Add LIQUIDBEES to the list if you would rather park it.")
+    if missing:
+        notes.append("Left out, no price data: " + ", ".join(s.replace(".NS", "") for s in missing) + ".")
+    twins: dict = {}
+    for p in picks:
+        if p["index"]:
+            twins.setdefault(p["index"], []).append(p["symbol"].replace(".NS", ""))
+    notes += [f"{' and '.join(v)} track the same index ({k}): holding both adds no diversification, so one is enough."
+              for k, v in twins.items() if len(v) > 1]
+    notes += ["Expense ratio and tracking error are not in this data: compare them on the fund factsheets before you buy." if custom else
+              "Where several ETFs track the same index, the most heavily traded one is used. Expense ratio and tracking error are "
               "not in this data: compare them on the fund factsheets before you buy.",
               "Do not put a lump sum in on one day. Buying in three or four parts over a few weeks averages out a bad entry, and "
               "rebalancing back to these weights once or twice a year is enough.",
               "Use limit orders near the indicative NAV (iNAV): an ETF's market price can drift from the value of what it holds."]
-    return {"capital": capital, "profile": profile, "profiles": describe(), "market_weak": weak, "rows": picks, "sleeves": sleeves,
+    return {"capital": capital, "profile": profile, "custom": custom, "missing": missing, "profiles": describe(), "market_weak": weak, "rows": picks, "sleeves": sleeves,
             "invested": invested, "leftover": max(capital - invested, 0.0), "parked": parked, "unplaced": 0.0 if cash else parked,
             "notes": notes}
