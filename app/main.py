@@ -301,9 +301,9 @@ def etfs(refresh: bool = False):
 
 
 @app.get("/api/etfs/allocate")
-def etf_allocate(capital: float = Query(500000, ge=0, le=1e12), profile: str = "balanced"):
+def etf_allocate(capital: float = Query(500000, ge=0, le=1e12), profile: str = "balanced", symbols: str = ""):
     """Split `capital` across ETFs: sleeve weights from the profile, adjusted for each ETF's trend and the Nifty's, then
-    turned into units. Works from the ETF screener's rows (same background job: poll until progress.running is false);
+    turned into units. `symbols` (comma-separated) splits it across your own list instead of the app's picks. Works from the ETF screener's rows (same background job: poll until progress.running is false);
     the split is applied per request, not cached."""
     res = _etf_screen()
     out = {"progress": res["progress"], "failed": res["failed"], "rows": [{"symbol": r["symbol"]} for r in res["rows"]],
@@ -313,7 +313,8 @@ def etf_allocate(capital: float = Query(500000, ge=0, le=1e12), profile: str = "
             mkt = cached("swing:market", 1800, lambda: swing.market(bench_df()))
         except Exception:
             mkt = None                        # the Nifty check only adds a trim; the split works without it
-        out["plan"] = allocate.build(res["rows"], capital, profile, mkt)
+        mine = [data.normalize(s) for s in symbols.split(",") if s.strip()][:100]
+        out["plan"] = allocate.build(res["rows"], capital, profile, mkt, mine or None)
     return ok(out)
 
 

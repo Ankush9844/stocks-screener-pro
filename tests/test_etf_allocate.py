@@ -89,3 +89,28 @@ def test_allocate_endpoint():
     twice = c.get("/api/etfs/allocate?capital=600000&profile=conservative").json()["plan"]
     assert [r["symbol"] for r in twice["rows"]] == [r["symbol"] for r in p["rows"]] and twice["invested"] > p["invested"]
     assert c.get("/api/etfs/allocate?capital=-5").status_code == 422
+
+
+def test_own_list_is_split_in_full():
+    mine = ["N50A.NS", "N50B.NS", "IT.NS", "FMCG.NS", "GOLD.NS", "NOPE.NS"]
+    sell = {"signals": {"medium": {"signal": "SELL", "score": 30}}}
+    plan = allocate.build(rows(FMCG=sell), 1_000_000, "balanced", {"ok": True, "gap": 0.05}, mine)
+    b = by(plan)
+    assert set(b) == {"N50A", "N50B", "IT", "FMCG", "GOLD"} and plan["custom"] and plan["missing"] == ["NOPE.NS"]   # every chosen ETF is used
+    assert math.isclose(sum(p["weight"] for p in plan["rows"]), 1) and plan["parked"] == 0 and plan["leftover"] < 100
+    assert b["FMCG"]["weight"] < b["IT"]["weight"] * 0.5                    # the SELL trend gets the smaller share
+    w = allocate.PROFILES["balanced"]["weights"]                              # core : tilts : gold keep the profile's proportions
+    assert math.isclose(next(s for s in plan["sleeves"] if s["key"] == "core")["base"], w["core"] / (w["core"] + w["tilts"] + w["gold"]))
+    assert any("same index" in n for n in plan["notes"]) and any("no cash ETF" in n for n in plan["notes"])
+    with_cash = allocate.build(rows(FMCG=sell), 1_000_000, "balanced", None, mine + ["LIQ.NS"])
+    assert with_cash["parked"] > 0 and by(with_cash)["LIQ"]["weight"] > with_cash["parked"]      # held-back money goes to the chosen cash ETF
+    one = allocate.build(rows(), 100_000, "aggressive", None, ["LIQ.NS"])
+    assert math.isclose(by(one)["LIQ"]["weight"], 1)                          # a sleeve the profile gives 0% still gets the money
+    assert allocate.build(rows(), 100_000, "balanced", None, ["NOPE.NS"])["rows"] == []
+
+
+def test_allocate_endpoint_with_own_list():
+    p = c.get("/api/etfs/allocate?capital=200000&symbols=GOLDBEES,ITBEES.NS,NIFTYBEES").json()["plan"]
+    assert p["custom"] and {r["symbol"] for r in p["rows"]} == {"GOLDBEES.NS", "ITBEES.NS", "NIFTYBEES.NS"}
+    assert math.isclose(sum(r["weight"] for r in p["rows"]), 1, abs_tol=1e-6) and 0 < p["invested"] <= 200000
+    assert not c.get("/api/etfs/allocate?capital=200000").json()["plan"]["custom"]
