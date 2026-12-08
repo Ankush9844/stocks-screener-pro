@@ -10,7 +10,7 @@ from fastapi import Body, Depends, FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
-from . import analysis, data, ipo, mf, plan, supa, swing, universe
+from . import allocate, analysis, data, ipo, mf, plan, supa, swing, universe
 
 ACCESS_COOKIE, REFRESH_COOKIE = "sp_at", "sp_rt"
 
@@ -287,13 +287,34 @@ def screener(refresh: bool = False):
     return ok(_screen("screener", syms, refresh))
 
 
+def _etf_screen(refresh: bool = False) -> dict:
+    syms = [e["symbol"] for e in universe.load_etfs()]
+    return _screen("etfs", syms, refresh, extra=lambda rows: {"categories": sorted({r["category"] for r in rows})})
+
+
 @app.get("/api/etfs")
 def etfs(refresh: bool = False):
     """ETF screener: returns, risk, liquidity and trend signals for every ETF in the universe (background job, poll like /api/screener)."""
-    syms = [e["symbol"] for e in universe.load_etfs()]
-    res = _screen("etfs", syms, refresh, extra=lambda rows: {"categories": sorted({r["category"] for r in rows})})
+    res = _etf_screen(refresh)
     res.setdefault("categories", sorted({r["category"] for r in res["rows"]}))
     return ok(res)
+
+
+@app.get("/api/etfs/allocate")
+def etf_allocate(capital: float = Query(500000, ge=0, le=1e12), profile: str = "balanced"):
+    """Split `capital` across ETFs: sleeve weights from the profile, adjusted for each ETF's trend and the Nifty's, then
+    turned into units. Works from the ETF screener's rows (same background job: poll until progress.running is false);
+    the split is applied per request, not cached."""
+    res = _etf_screen()
+    out = {"progress": res["progress"], "failed": res["failed"], "rows": [{"symbol": r["symbol"]} for r in res["rows"]],
+           "as_of": res["as_of"], "mode": data.mode(), "plan": None}
+    if not res.get("partial"):
+        try:
+            mkt = cached("swing:market", 1800, lambda: swing.market(bench_df()))
+        except Exception:
+            mkt = None                        # the Nifty check only adds a trim; the split works without it
+        out["plan"] = allocate.build(res["rows"], capital, profile, mkt)
+    return ok(out)
 
 
 # ------------------------------------------------------------------ stock detail
