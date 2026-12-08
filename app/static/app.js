@@ -580,12 +580,18 @@ async function etfsView(refresh) {
   const core = rows.filter(r => r.role === "core");
   view.innerHTML = `
   <h2>ETFs</h2><p class="sub">${rows.length} NSE-listed ETFs analysed ${d.failed.length ? `(${d.failed.length} failed: ${esc(d.failed.map(short).join(", "))})` : ""} · as of ${esc(d.as_of)}. ETFs have no company fundamentals, so they are judged on returns, risk, liquidity and their role in a portfolio. Click a row to open.</p>
+  <div class="card" style="margin-bottom:16px"><h3>ETF allocator: how to split your money</h3>
+    <p class="note">Enter the amount you want to invest. The app picks a few ETFs from the list below and gives each a weight from today's market reading: each ETF's trend and momentum, its volatility and liquidity, and whether the Nifty is above its 200-day average.</p>
+    <div class="filters" style="margin-top:10px"><label>Amount to invest ₹<input id="eac" type="number" min="0" step="1000" value="${+localStorage.getItem("etfCapital") || +localStorage.getItem("swingCapital") || 500000}" style="width:130px"></label>
+      <label>Profile<select id="eap">${[["conservative", "Conservative"], ["balanced", "Balanced"], ["aggressive", "Aggressive"]].map(([k, l]) => `<option value="${k}" ${k === (localStorage.getItem("etfProfile") || "balanced") ? "selected" : ""}>${l}</option>`).join("")}</select></label>
+      <button class="primary" id="eago">Update</button></div>
+    <div id="eal"><div class="spin">Working out the split…</div></div></div>
   <div class="grid g3" style="margin-bottom:16px">
     <div class="card"><h3>Core index ETFs</h3>${core.map(r => `<a class="pill" href="#/stock/${encodeURIComponent(r.symbol)}">${esc(short(r.symbol))} · ${spct(r.ret_1y, 0)}</a>`).join("")}<p class="note">Broad-market trackers: the default long-term holding and the benchmark for everything else. 1-year return shown.</p></div>
     <div class="card"><h3>Best 3-year CAGR</h3>${best.map(r => `<a class="pill" href="#/stock/${encodeURIComponent(r.symbol)}">${esc(short(r.symbol))} · ${pct(r.cagr_3y, 0)}</a>`).join("") || `<span class="neu">Not enough history yet.</span>`}<p class="note">Past winners are often sector or thematic bets that mean-revert. Check drawdown and volatility before chasing.</p></div>
     <div class="card"><h3>Medium-term trend</h3><div class="v" style="font-size:20px;font-weight:600"><span class="pos">${rows.filter(r => r.signals.medium.signal === "BUY").length} buy</span> · <span style="color:var(--amber)">${rows.filter(r => r.signals.medium.signal === "HOLD").length} hold</span> · <span class="neg">${rows.filter(r => r.signals.medium.signal === "SELL").length} sell</span></div><p class="note">Momentum-only signals (3-12 months). A SELL on a core ETF means "pause lump sums", never "stop your SIP".</p></div>
   </div>
-  <div class="filters">
+  <div class="filters" id="efil">
     <label>Category<select id="ecat"><option value="">All</option>${d.categories.map(x => `<option>${esc(x)}</option>`).join("")}</select></label>
     <label>Medium-term signal<select id="esig"><option value="">Any</option><option>BUY</option><option>HOLD</option><option>SELL</option></select></label>
     <label>Liquidity<select id="eliq"><option value="">Any</option><option value="liquid">Liquid only</option></select></label>
@@ -607,10 +613,41 @@ async function etfsView(refresh) {
       || `<tr><td colspan="15" class="neu">No ETFs match these filters.</td></tr>`;
   };
   draw();
-  view.querySelectorAll(".filters select").forEach(el => el.addEventListener("input", draw));
+  view.querySelectorAll("#efil select").forEach(el => el.addEventListener("input", draw));
   $("#eref").onclick = () => etfsView(true);
   $("#ehead").onclick = e => { const k = e.target.dataset.k; if (!k) return; STATE.esort = { k, dir: STATE.esort.k === k ? -STATE.esort.dir : -1 }; draw(); };
   $("#ebody").onclick = e => { const t = e.target.closest("tr[data-s]"); if (t) location.hash = "#/stock/" + encodeURIComponent(t.dataset.s); };
+  const allocate = async () => {
+    const capital = Math.max(0, +$("#eac").value || 0), profile = $("#eap").value;
+    localStorage.setItem("etfCapital", capital); localStorage.setItem("etfProfile", profile);
+    try {
+      const d = await screen(`/api/etfs/allocate?capital=${capital}&profile=${profile}`, false, "the ETF list", { el: $("#eal"), key: "allocpoll" });
+      if (d && $("#eal")) $("#eal").innerHTML = allocView(d.plan, d.progress, short);
+    } catch (e) { const el = $("#eal"); if (el && !e.auth) el.innerHTML = `<p class="neg">${esc(e.message)}</p>`; }
+  };
+  $("#eago").onclick = allocate;
+  $("#eac").onkeydown = e => { if (e.key === "Enter") allocate(); };
+  $("#eap").onchange = allocate;
+  $("#eal").onclick = e => { const t = e.target.closest("tr[data-s]"); if (t) location.hash = "#/stock/" + encodeURIComponent(t.dataset.s); };
+  allocate();
+}
+
+function allocView(p, progress, short) {
+  if (!p) return `<p class="neg">${esc(progress?.error || "The ETF list did not finish loading. Use Refresh data below and try again.")}</p>`;
+  if (!p.rows.length) return `<p class="neu">No ETF prices to work with yet.</p>`;
+  const used = p.sleeves.filter(s => s.weight > 0 || s.base > 0), color = k => PALETTE[p.sleeves.findIndex(s => s.key === k) % PALETTE.length];
+  return `<p class="note" style="margin:0 0 8px"><b>${esc(p.profiles[p.profile].name)}</b>: ${esc(p.profiles[p.profile].text)} ${money(p.capital)} across ${p.rows.length} ETFs.</p>
+  <div style="display:flex;height:14px;border-radius:7px;overflow:hidden;margin-bottom:6px">${used.filter(s => s.weight > 0).map(s => `<i title="${esc(s.name)} ${pct(s.weight, 0)}" style="width:${(s.weight * 100).toFixed(2)}%;background:${color(s.key)}"></i>`).join("")}</div>
+  <div style="margin-bottom:10px">${used.map(s => `<span class="pill"><i style="display:inline-block;width:8px;height:8px;border-radius:50%;background:${color(s.key)};margin-right:5px"></i>${esc(s.name)} <b>${pct(s.weight, 0)}</b>${Math.abs(s.weight - s.base) >= 0.005 ? ` <span class="muted">normally ${pct(s.base, 0)}</span>` : ""}</span>`).join("")}</div>
+  <div class="tablewrap" style="max-height:none"><table><thead><tr><th>ETF</th><th>Sleeve</th><th>Trend</th><th>Weight</th><th>Amount</th><th>Price</th><th>Units</th><th>Invested</th><th style="text-align:left">Why this weight</th></tr></thead><tbody>
+    ${p.rows.map(r => `<tr class="click" data-s="${esc(r.symbol)}"><td><b>${esc(short(r.symbol))}</b> <span class="muted">${esc(r.index || r.name)}</span></td>
+      <td class="muted"><i style="display:inline-block;width:8px;height:8px;border-radius:50%;background:${color(r.sleeve)};margin-right:5px"></i>${esc(r.sleeve_name)}</td><td>${r.sleeve === "cash" ? `<span class="muted">-</span>` : sigBadge(r.signal)}</td>
+      <td><b>${pct(r.weight, 1)}</b></td><td>${money(r.amount)}</td><td>${num(r.price)}</td><td><b>${num(r.qty, 0)}</b>${r.qty ? "" : ` <span class="muted" title="The amount for this ETF is less than the price of one unit">too small</span>`}</td><td>${money(r.value)}</td>
+      <td class="muted" style="white-space:normal;text-align:left;min-width:260px">${esc(r.why)}${r.thin ? ` <span class="neg">Thinly traded: use limit orders.</span>` : ""}</td></tr>`).join("")}
+    <tr><td colspan="3"><b>Total</b></td><td><b>${pct(p.rows.reduce((a, r) => a + r.weight, 0), 0)}</b></td><td>${money(p.capital)}</td><td></td><td></td><td><b>${money(p.invested)}</b></td>
+      <td class="muted" style="white-space:normal;text-align:left">${money(p.leftover)} left over: too little for one more whole unit${p.unplaced ? ` (includes the ${pct(p.unplaced, 0)} held back, as there is no cash ETF to park it in)` : ""}.</td></tr></tbody></table></div>
+  <ul class="reasons" style="margin-top:10px">${p.notes.map((n, j) => `<li class="${j === 0 && p.market_weak ? "neg" : "neu"}">${esc(n)}</li>`).join("")}</ul>
+  <p class="note">Units are whole ETF units at the last price. The weights follow fixed rules applied to past prices; they are a starting point for your own decision, not advice. ${STATE.mode === "demo" ? "<b>Demo prices are made-up numbers: switch to live data before acting on this.</b>" : ""}</p>`;
 }
 
 function financialsCard(el, f) {
